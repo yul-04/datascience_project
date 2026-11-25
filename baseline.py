@@ -64,22 +64,22 @@ def write_csv(path, header, rows):
         writer.writerows(rows)
 
 
-def run(args):
+def load_data(data_dir):
     interactions = defaultdict(set)
     row_count = 0
-    for user, item in read_ids(args.data_dir / "train.csv", ("user_id", "item_id")):
+    for user, item in read_ids(data_dir / "train.csv", ("user_id", "item_id")):
         interactions[user].add(item)
         row_count += 1
     if not interactions:
         raise ValueError("train.csv is empty")
 
-    users = [user for (user,) in read_ids(args.data_dir / "test.csv", ("user_id",))]
+    users = [user for (user,) in read_ids(data_dir / "test.csv", ("user_id",))]
     if not users or len(users) != len(set(users)):
         raise ValueError("test.csv must contain a nonempty list of unique users")
     if set(users) - interactions.keys():
         raise ValueError("Some test users have no training interactions")
 
-    sample_path = args.data_dir / "sample_submission.csv"
+    sample_path = data_dir / "sample_submission.csv"
     if sample_path.exists():
         sample_users = [user for (user,) in read_ids(sample_path, ("user_id",))]
         if len(sample_users) != len(users) or set(sample_users) != set(users):
@@ -88,6 +88,11 @@ def run(args):
             if csv.DictReader(source).fieldnames != ["user_id", "item_id"]:
                 raise ValueError("Unexpected sample_submission.csv columns")
 
+    return interactions, users, row_count
+
+
+def run(args):
+    interactions, users, row_count = load_data(args.data_dir)
     train, validation = split_interactions(interactions, args.val_fraction, args.seed)
     ranking = popularity_ranking(train)
     hits = 0
