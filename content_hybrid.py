@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from scipy.sparse import csr_matrix
 
-from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data
+from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data, write_csv
 from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
 from lightgcn import positive_int, recall_at_20, save_json
 
@@ -64,8 +64,7 @@ def standardize_unseen(scores, mask, unseen_counts):
 
 
 @torch.no_grad()
-def evaluate(model, item_features, pairs, train, validation, batch_size):
-    users = sorted(user for user, items in validation.items() if items)
+def predict_hybrid(model, item_features, pairs, train, users, weights, batch_size):
     interactions = csr_matrix(
         (np.ones(len(pairs), dtype=np.float32), (pairs[:, 0], pairs[:, 1])),
         shape=(NUM_USERS, NUM_ITEMS),
@@ -74,7 +73,7 @@ def evaluate(model, item_features, pairs, train, validation, batch_size):
     item_features_t = item_features.T.tocsr()
     user_vectors, item_vectors = model()
     device = user_vectors.device
-    predictions = {weight: [] for weight in CONTENT_WEIGHTS}
+    predictions = {weight: [] for weight in weights}
     for start in range(0, len(users), batch_size):
         batch = users[start:start + batch_size]
         indices = torch.tensor(batch, device=device)
@@ -89,37 +88,46 @@ def evaluate(model, item_features, pairs, train, validation, batch_size):
         unseen_counts = (~mask).sum(dim=1, keepdim=True)
         collaborative_z = standardize_unseen(collaborative.clone(), mask, unseen_counts)
         content_z = standardize_unseen(content, mask, unseen_counts)
-        for weight in CONTENT_WEIGHTS:
+        for weight in weights:
             # Use the original scores for the checkpoint-only control.
             scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
             scores.masked_fill_(mask, -torch.inf)
             predictions[weight].extend(scores.topk(TOP_K, dim=1).indices.cpu().tolist())
-    return [
-        {"content_weight": weight, **recall_at_20(users, predictions[weight], validation)}
-        for weight in CONTENT_WEIGHTS
-    ]
+    return predictions
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--validation-file", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validation-file", type=Path)
+    mode.add_argument("--content-weight", type=float, help="Blend weight for full-data submission")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--batch-size", type=positive_int, default=1024)
     args = parser.parse_args()
+    if args.content_weight is not None and not 0 <= args.content_weight <= 1:
+        parser.error("--content-weight must be between 0 and 1")
 
     start = time.perf_counter()
     torch.set_num_threads(4)
     device = torch.device("cuda")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    if checkpoint["model"] != "lightgcn" or not checkpoint["split_hash"]:
-        raise ValueError("A LightGCN validation checkpoint is required")
-    interactions, _, _ = load_data(args.data_dir)
-    train, validation = load_split(interactions, args.validation_file, seed=42, fraction=0.1)
-    if (fingerprint(pairs_array(interactions)) != checkpoint["data_hash"]
-            or fingerprint(pairs_array(validation)) != checkpoint["split_hash"]):
-        raise ValueError("Data or validation split differs from the checkpoint")
+    if checkpoint["model"] != "lightgcn":
+        raise ValueError("A LightGCN checkpoint is required")
+    if bool(checkpoint["split_hash"]) != bool(args.validation_file):
+        raise ValueError("Use a validation checkpoint for evaluation or a full-data checkpoint for submission")
+    interactions, test_users, _ = load_data(args.data_dir)
+    if fingerprint(pairs_array(interactions)) != checkpoint["data_hash"]:
+        raise ValueError("Data differs from the checkpoint")
+    if args.validation_file:
+        train, validation = load_split(interactions, args.validation_file, seed=42, fraction=0.1)
+        if fingerprint(pairs_array(validation)) != checkpoint["split_hash"]:
+            raise ValueError("Validation split differs from the checkpoint")
+        users = sorted(user for user, items in validation.items() if items)
+        weights = CONTENT_WEIGHTS
+    else:
+        train, users, weights = interactions, test_users, (args.content_weight,)
     pairs = pairs_array(train)
     config = checkpoint["config"]
     graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
@@ -127,20 +135,40 @@ def main():
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
     features, metadata_items = item_profiles(args.data_dir / "item_meta.jsonl")
-    results = evaluate(model, features, pairs, train, validation, args.batch_size)
-    if results[0]["recall_at_20"] != checkpoint["recall_at_20"]:
-        raise ValueError("Checkpoint-only control did not reproduce the original validation score")
-    best = max(results, key=lambda row: row["recall_at_20"])
-    args.output_dir.mkdir(parents=True, exist_ok=False)
-    save_json(args.output_dir / "metrics.json", {
+    predictions = predict_hybrid(model, features, pairs, train, users, weights, args.batch_size)
+    metrics = {
         "checkpoint": str(args.checkpoint), "checkpoint_epoch": checkpoint["epoch"],
         "split_hash": checkpoint["split_hash"], "data_hash": checkpoint["data_hash"],
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
-        "feature_count": features.shape[1], "best": best, "results": results,
-        "elapsed_seconds": time.perf_counter() - start,
-    })
-    for result in results:
-        print(json.dumps(result), flush=True)
+        "feature_count": features.shape[1],
+    }
+    if args.validation_file:
+        results = [
+            {"content_weight": weight, **recall_at_20(users, predictions[weight], validation)}
+            for weight in weights
+        ]
+        if results[0]["recall_at_20"] != checkpoint["recall_at_20"]:
+            raise ValueError("Checkpoint-only control did not reproduce the original validation score")
+        metrics.update(best=max(results, key=lambda row: row["recall_at_20"]), results=results)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        rows = []
+        for user, items in zip(users, predictions[args.content_weight], strict=True):
+            if len(items) != TOP_K or len(set(items)) != TOP_K or set(items) & train[user]:
+                raise ValueError(f"Invalid Top-20 recommendations for user {user}")
+            rows.append((user, " ".join(map(str, items))))
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        submission = args.output_dir / "submission.csv"
+        temporary = submission.with_suffix(".csv.tmp")
+        write_csv(temporary, ("user_id", "item_id"), rows)
+        temporary.replace(submission)
+        metrics.update(content_weight=args.content_weight, submission_users=len(rows))
+        print(f"Submission saved to {submission}", flush=True)
+    metrics["elapsed_seconds"] = time.perf_counter() - start
+    save_json(args.output_dir / "metrics.json", metrics)
+    if args.validation_file:
+        for result in results:
+            print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
