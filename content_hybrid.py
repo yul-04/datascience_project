@@ -1,6 +1,7 @@
 """Evaluate title/category TF-IDF blended with a LightGCN validation checkpoint."""
 
 import argparse
+import csv
 import json
 import re
 import time
@@ -16,6 +17,7 @@ from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
 from lightgcn import positive_int, recall_at_20, save_json
 
 CONTENT_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 1.0)
+MILLISECONDS_PER_DAY = 86_400_000
 TITLE_WORD = re.compile(r"[^\W_]+")
 
 
@@ -63,13 +65,35 @@ def standardize_unseen(scores, mask, unseen_counts):
     return scores.div_(scale.clamp_min(1e-8))
 
 
-@torch.no_grad()
-def predict_hybrid(model, item_features, pairs, train, users, weights, batch_size):
+def training_ages(path, train, pairs):
+    timestamps = {}
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        for row in csv.DictReader(source):
+            user, item = int(row["user_id"]), int(row["item_id"])
+            if item in train[user]:
+                key = (user, item)
+                timestamp = int(row["timestamp"])
+                timestamps[key] = max(timestamps.get(key, timestamp), timestamp)
+    times = np.fromiter((timestamps[(u, i)] for u, i in pairs), dtype=np.int64, count=len(pairs))
+    latest = np.full(NUM_USERS, np.iinfo(np.int64).min, dtype=np.int64)
+    np.maximum.at(latest, pairs[:, 0], times)
+    return (latest[pairs[:, 0]] - times) / MILLISECONDS_PER_DAY
+
+
+def user_profiles(item_features, pairs, ages, half_life):
+    interaction_weights = (
+        np.exp2(-ages / half_life).astype(np.float32) if half_life is not None
+        else np.ones(len(pairs), dtype=np.float32)
+    )
     interactions = csr_matrix(
-        (np.ones(len(pairs), dtype=np.float32), (pairs[:, 0], pairs[:, 1])),
+        (interaction_weights, (pairs[:, 0], pairs[:, 1])),
         shape=(NUM_USERS, NUM_ITEMS),
     )
-    user_features = normalize_rows(interactions @ item_features)
+    return normalize_rows(interactions @ item_features)
+
+
+@torch.no_grad()
+def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size):
     item_features_t = item_features.T.tocsr()
     user_vectors, item_vectors = model()
     device = user_vectors.device
@@ -107,9 +131,13 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--batch-size", type=positive_int, default=1024)
+    parser.add_argument("--half-life-days", type=positive_int, nargs="+",
+                        help="Recency half-lives for validation, or one half-life for submission")
     args = parser.parse_args()
     if args.content_weight is not None and not 0 <= args.content_weight <= 1:
         parser.error("--content-weight must be between 0 and 1")
+    if not args.validation_file and args.half_life_days and len(args.half_life_days) != 1:
+        parser.error("Submission requires a single half-life")
 
     start = time.perf_counter()
     torch.set_num_threads(4)
@@ -127,7 +155,7 @@ def main():
         if fingerprint(pairs_array(validation)) != checkpoint["split_hash"]:
             raise ValueError("Validation split differs from the checkpoint")
         users = sorted(user for user, items in validation.items() if items)
-        weights = CONTENT_WEIGHTS
+        weights = (0.0, 0.35) if args.half_life_days else CONTENT_WEIGHTS
     else:
         train, users, weights = interactions, test_users, (args.content_weight,)
     pairs = pairs_array(train)
@@ -140,7 +168,10 @@ def main():
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
     features, metadata_items = item_profiles(args.data_dir / "item_meta.jsonl")
-    predictions = predict_hybrid(model, features, pairs, train, users, weights, args.batch_size)
+    half_lives = args.half_life_days or [None]
+    if args.validation_file and args.half_life_days:
+        half_lives = [None, *dict.fromkeys(half_lives)]
+    ages = training_ages(args.data_dir / "train.csv", train, pairs) if args.half_life_days else None
     metrics = {
         "checkpoint": str(args.checkpoint), "checkpoint_epoch": checkpoint["epoch"],
         "item_bias": config.get("item_bias", False),
@@ -149,15 +180,25 @@ def main():
         "feature_count": features.shape[1],
     }
     if args.validation_file:
-        results = [
-            {"content_weight": weight, **recall_at_20(users, predictions[weight], validation)}
-            for weight in weights
-        ]
+        results = []
+        for half_life in half_lives:
+            profiles = user_profiles(features, pairs, ages, half_life)
+            blend_weights = (0.35,) if half_life else weights
+            predictions = predict_hybrid(model, features, profiles, train, users, blend_weights, args.batch_size)
+            for weight in blend_weights:
+                result = {"content_weight": weight, **recall_at_20(users, predictions[weight], validation)}
+                if args.half_life_days:
+                    result["half_life_days"] = half_life
+                results.append(result)
+                print(json.dumps(result), flush=True)
         if results[0]["recall_at_20"] != checkpoint["recall_at_20"]:
             raise ValueError("Checkpoint-only control did not reproduce the original validation score")
         metrics.update(best=max(results, key=lambda row: row["recall_at_20"]), results=results)
         args.output_dir.mkdir(parents=True, exist_ok=False)
     else:
+        half_life = half_lives[0]
+        profiles = user_profiles(features, pairs, ages, half_life)
+        predictions = predict_hybrid(model, features, profiles, train, users, weights, args.batch_size)
         rows = []
         for user, items in zip(users, predictions[args.content_weight], strict=True):
             if len(items) != TOP_K or len(set(items)) != TOP_K or set(items) & train[user]:
@@ -169,12 +210,11 @@ def main():
         write_csv(temporary, ("user_id", "item_id"), rows)
         temporary.replace(submission)
         metrics.update(content_weight=args.content_weight, submission_users=len(rows))
+        if half_life:
+            metrics["half_life_days"] = half_life
         print(f"Submission saved to {submission}", flush=True)
     metrics["elapsed_seconds"] = time.perf_counter() - start
     save_json(args.output_dir / "metrics.json", metrics)
-    if args.validation_file:
-        for result in results:
-            print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
