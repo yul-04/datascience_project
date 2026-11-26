@@ -17,6 +17,8 @@ from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
 from lightgcn import positive_int, recall_at_20, save_json
 
 CONTENT_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 1.0)
+ITEM_CF_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 1.0)
+ITEM_CF_SHRINKAGE = 10
 MILLISECONDS_PER_DAY = 86_400_000
 TITLE_WORD = re.compile(r"[^\W_]+")
 
@@ -92,9 +94,28 @@ def user_profiles(item_features, pairs, ages, half_life):
     return normalize_rows(interactions @ item_features)
 
 
+def item_cf_matrices(pairs):
+    interactions = csr_matrix(
+        (np.ones(len(pairs), dtype=np.float32), (pairs[:, 0], pairs[:, 1])),
+        shape=(NUM_USERS, NUM_ITEMS),
+    )
+    similarity = (interactions.T @ interactions).tocsr()
+    support = similarity.diagonal()
+    similarity.setdiag(0)
+    similarity.eliminate_zeros()
+    for item in range(NUM_ITEMS):
+        start, end = similarity.indptr[item:item + 2]
+        counts = similarity.data[start:end]
+        neighbors = similarity.indices[start:end]
+        counts *= counts / (
+            np.sqrt(support[item] * support[neighbors]) * (counts + ITEM_CF_SHRINKAGE)
+        )
+    return interactions, similarity
+
+
 @torch.no_grad()
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
-                   item_bias_scale=1.0):
+                   item_bias_scale=1.0, item_cf=None):
     item_features_t = item_features.T.tocsr()
     user_vectors, item_vectors = model()
     device = user_vectors.device
@@ -115,9 +136,17 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         unseen_counts = (~mask).sum(dim=1, keepdim=True)
         collaborative_z = standardize_unseen(collaborative.clone(), mask, unseen_counts)
         content_z = standardize_unseen(content, mask, unseen_counts)
+        if item_cf is not None:
+            interactions, similarity = item_cf
+            cf_scores = torch.from_numpy((interactions[batch] @ similarity).toarray()).to(device)
+            cf_scores = standardize_unseen(cf_scores, mask, unseen_counts)
+            hybrid = collaborative_z.lerp(content_z, 0.35)
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
+            if item_cf is not None:
+                scores = hybrid.lerp(cf_scores, weight)
+            else:
+                scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
             scores.masked_fill_(mask, -torch.inf)
             predictions[weight].extend(scores.topk(TOP_K, dim=1).indices.cpu().tolist())
     return predictions
@@ -136,6 +165,10 @@ def main():
                         help="Recency half-lives for validation, or one half-life for submission")
     parser.add_argument("--item-bias-scales", type=float, nargs="+",
                         help="Compare item bias strengths at 35%% content weight in validation")
+    parser.add_argument("--item-cf", action="store_true",
+                        help="Evaluate item-item CF alone and blended with the existing hybrid")
+    parser.add_argument("--item-cf-weight", type=float,
+                        help="Item-item CF blend weight for full-data submission")
     args = parser.parse_args()
     if args.content_weight is not None and not 0 <= args.content_weight <= 1:
         parser.error("--content-weight must be between 0 and 1")
@@ -146,6 +179,12 @@ def main():
         or any(not np.isfinite(scale) or scale < 0 for scale in args.item_bias_scales)
     ):
         parser.error("--item-bias-scales requires validation without recency and finite nonnegative scales")
+    if args.item_cf and (not args.validation_file or args.half_life_days or args.item_bias_scales):
+        parser.error("--item-cf requires validation with uniform profile weights and no bias sweep")
+    if args.item_cf_weight is not None and (
+        args.content_weight != 0.35 or args.half_life_days or not 0 <= args.item_cf_weight <= 1
+    ):
+        parser.error("--item-cf-weight requires submission with 35% content weight, no recency, and a weight from 0 to 1")
 
     start = time.perf_counter()
     torch.set_num_threads(4)
@@ -189,7 +228,24 @@ def main():
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
     }
-    if args.item_bias_scales is not None:
+    if args.item_cf:
+        profiles = user_profiles(features, pairs, None, None)
+        predictions = predict_hybrid(
+            model, features, profiles, train, users, ITEM_CF_WEIGHTS, args.batch_size,
+            item_cf=item_cf_matrices(pairs),
+        )
+        results = [
+            {"item_cf_weight": weight, **recall_at_20(users, predictions[weight], validation)}
+            for weight in ITEM_CF_WEIGHTS
+        ]
+        metrics.update(
+            base_content_weight=0.35, item_cf_shrinkage=ITEM_CF_SHRINKAGE,
+            best=max(results, key=lambda row: row["recall_at_20"]), results=results,
+        )
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        for result in results:
+            print(json.dumps(result), flush=True)
+    elif args.item_bias_scales is not None:
         profiles = user_profiles(features, pairs, None, None)
         results = []
         for scale in dict.fromkeys((1.0, *args.item_bias_scales)):
@@ -227,9 +283,18 @@ def main():
     else:
         half_life = half_lives[0]
         profiles = user_profiles(features, pairs, ages, half_life)
-        predictions = predict_hybrid(model, features, profiles, train, users, weights, args.batch_size)
+        prediction_weight = args.content_weight
+        item_cf = None
+        if args.item_cf_weight is not None:
+            prediction_weight = args.item_cf_weight
+            item_cf = item_cf_matrices(pairs)
+            metrics.update(item_cf_weight=prediction_weight, item_cf_shrinkage=ITEM_CF_SHRINKAGE)
+        predictions = predict_hybrid(
+            model, features, profiles, train, users, (prediction_weight,), args.batch_size,
+            item_cf=item_cf,
+        )
         rows = []
-        for user, items in zip(users, predictions[args.content_weight], strict=True):
+        for user, items in zip(users, predictions[prediction_weight], strict=True):
             if len(items) != TOP_K or len(set(items)) != TOP_K or set(items) & train[user]:
                 raise ValueError(f"Invalid Top-20 recommendations for user {user}")
             rows.append((user, " ".join(map(str, items))))
