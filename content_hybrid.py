@@ -1,0 +1,147 @@
+"""Evaluate title/category TF-IDF blended with a LightGCN validation checkpoint."""
+
+import argparse
+import json
+import re
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import torch
+from scipy.sparse import csr_matrix
+
+from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data
+from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
+from lightgcn import positive_int, recall_at_20, save_json
+
+CONTENT_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 1.0)
+TITLE_WORD = re.compile(r"[^\W_]+")
+
+
+def normalize_rows(matrix):
+    norms = np.sqrt(np.asarray(matrix.multiply(matrix).sum(axis=1)).ravel())
+    scales = np.divide(1, norms, out=np.zeros_like(norms), where=norms > 0)
+    return matrix.multiply(scales[:, None]).tocsr()
+
+
+def item_profiles(path):
+    vocabulary = {}
+    seen_ids = set()
+    rows, columns, counts = [], [], []
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            item = json.loads(line)
+            item_id = item["item_id"]
+            if not 0 <= item_id < NUM_ITEMS or item_id in seen_ids:
+                raise ValueError(f"Invalid or duplicate metadata item_id: {item_id}")
+            seen_ids.add(item_id)
+            title = (item.get("title") or "").casefold()
+            terms = Counter(f"title:{word}" for word in TITLE_WORD.findall(title))
+            path_parts = []
+            for category in item.get("categories") or []:
+                path_parts.append(category.strip().casefold())
+                terms["category:" + " > ".join(path_parts)] = 1
+            for term, count in terms.items():
+                rows.append(item_id)
+                columns.append(vocabulary.setdefault(term, len(vocabulary)))
+                counts.append(count)
+    matrix = csr_matrix(
+        (np.asarray(counts, dtype=np.float32), (rows, columns)),
+        shape=(NUM_ITEMS, len(vocabulary)),
+    )
+    df = np.bincount(np.asarray(columns, dtype=np.int64), minlength=len(vocabulary))
+    idf = (np.log((1 + NUM_ITEMS) / (1 + df)) + 1).astype(np.float32)
+    return normalize_rows(matrix.multiply(idf)), len(seen_ids)
+
+
+def standardize_unseen(scores, mask, unseen_counts):
+    scores.masked_fill_(mask, 0)
+    mean = scores.sum(dim=1, keepdim=True) / unseen_counts
+    scores.sub_(mean).masked_fill_(mask, 0)
+    scale = (scores.square().sum(dim=1, keepdim=True) / unseen_counts).sqrt()
+    return scores.div_(scale.clamp_min(1e-8))
+
+
+@torch.no_grad()
+def evaluate(model, item_features, pairs, train, validation, batch_size):
+    users = sorted(user for user, items in validation.items() if items)
+    interactions = csr_matrix(
+        (np.ones(len(pairs), dtype=np.float32), (pairs[:, 0], pairs[:, 1])),
+        shape=(NUM_USERS, NUM_ITEMS),
+    )
+    user_features = normalize_rows(interactions @ item_features)
+    item_features_t = item_features.T.tocsr()
+    user_vectors, item_vectors = model()
+    device = user_vectors.device
+    predictions = {weight: [] for weight in CONTENT_WEIGHTS}
+    for start in range(0, len(users), batch_size):
+        batch = users[start:start + batch_size]
+        indices = torch.tensor(batch, device=device)
+        collaborative = user_vectors[indices] @ item_vectors.T
+        content = torch.from_numpy((user_features[batch] @ item_features_t).toarray()).to(device)
+        mask = torch.zeros_like(collaborative, dtype=torch.bool)
+        rows, items = [], []
+        for row, user in enumerate(batch):
+            rows.extend([row] * len(train[user]))
+            items.extend(train[user])
+        mask[torch.tensor(rows, device=device), torch.tensor(items, device=device)] = True
+        unseen_counts = (~mask).sum(dim=1, keepdim=True)
+        collaborative_z = standardize_unseen(collaborative.clone(), mask, unseen_counts)
+        content_z = standardize_unseen(content, mask, unseen_counts)
+        for weight in CONTENT_WEIGHTS:
+            # Use the original scores for the checkpoint-only control.
+            scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
+            scores.masked_fill_(mask, -torch.inf)
+            predictions[weight].extend(scores.topk(TOP_K, dim=1).indices.cpu().tolist())
+    return [
+        {"content_weight": weight, **recall_at_20(users, predictions[weight], validation)}
+        for weight in CONTENT_WEIGHTS
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--validation-file", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--batch-size", type=positive_int, default=1024)
+    args = parser.parse_args()
+
+    start = time.perf_counter()
+    torch.set_num_threads(4)
+    device = torch.device("cuda")
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    if checkpoint["model"] != "lightgcn" or not checkpoint["split_hash"]:
+        raise ValueError("A LightGCN validation checkpoint is required")
+    interactions, _, _ = load_data(args.data_dir)
+    train, validation = load_split(interactions, args.validation_file, seed=42, fraction=0.1)
+    if (fingerprint(pairs_array(interactions)) != checkpoint["data_hash"]
+            or fingerprint(pairs_array(validation)) != checkpoint["split_hash"]):
+        raise ValueError("Data or validation split differs from the checkpoint")
+    pairs = pairs_array(train)
+    config = checkpoint["config"]
+    graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
+    model = LightGCN(NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph).to(device)
+    model.load_state_dict(checkpoint["state_dict"])
+    model.eval()
+    features, metadata_items = item_profiles(args.data_dir / "item_meta.jsonl")
+    results = evaluate(model, features, pairs, train, validation, args.batch_size)
+    if results[0]["recall_at_20"] != checkpoint["recall_at_20"]:
+        raise ValueError("Checkpoint-only control did not reproduce the original validation score")
+    best = max(results, key=lambda row: row["recall_at_20"])
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    save_json(args.output_dir / "metrics.json", {
+        "checkpoint": str(args.checkpoint), "checkpoint_epoch": checkpoint["epoch"],
+        "split_hash": checkpoint["split_hash"], "data_hash": checkpoint["data_hash"],
+        "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
+        "feature_count": features.shape[1], "best": best, "results": results,
+        "elapsed_seconds": time.perf_counter() - start,
+    })
+    for result in results:
+        print(json.dumps(result), flush=True)
+
+
+if __name__ == "__main__":
+    main()

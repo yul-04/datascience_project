@@ -4,10 +4,10 @@
 
 Amazon 의류·신발·주얼리 상호작용으로 사용자별 상품 20개를 추천합니다. 사용자 36,043명, 상품 19,547개, 학습 상호작용 615,942건이며, 평가 지표는 Recall@20입니다.
 
-데이터는 리포 밖 폴더에 보관하고 실행 시 경로를 전달합니다. 아래 명령의 경로는 예시이며 실제 다운로드 폴더로 바꾸면 됩니다. 첫 실행에 필요한 파일은 `train.csv`, `test.csv`이며, 같은 폴더에 `sample_submission.csv`가 있으면 사용자 목록과 컬럼도 대조합니다.
+프로젝트 루트의 `datasets/`에 데이터를 보관합니다. 첫 실행에 필요한 파일은 `train.csv`, `test.csv`이며, 같은 폴더에 `sample_submission.csv`가 있으면 사용자 목록과 컬럼도 대조합니다.
 
 ```powershell
-python baseline.py --data-dir "D:\datasets\amazon_recommendation"
+python baseline.py --data-dir .\datasets --output-dir .\experiments\popularity
 ```
 
 `baseline.py`는 Python 표준 라이브러리만 사용합니다. Gram에서 CPU로 실행할 수 있습니다.
@@ -27,7 +27,7 @@ python baseline.py --data-dir "D:\datasets\amazon_recommendation"
 
 ## 진행 순서
 
-1. 외부 폴더에 데이터를 다운로드하고 인기 상품 기준선을 실행합니다. 실제 데이터 집계, Recall@20, 제출 형식을 확인합니다.
+1. `datasets/`에 데이터를 준비하고 인기 상품 기준선을 실행합니다. 실제 데이터 집계, Recall@20, 제출 형식을 확인합니다.
 2. GPU 노트북의 RTX 4060 Laptop 8GB에서 `lightgcn.py`를 실행합니다. 처음 5 epoch의 시간과 메모리를 측정한 뒤 학습량을 정합니다.
 3. 동일한 검증 데이터에서 LightGCN 설정을 비교합니다. Ordering Artifact, 상품 메타데이터와 리뷰는 각각 추가했을 때의 점수 변화를 측정합니다.
 4. 선택한 설정을 원본 학습 데이터 전체에 적용해 최종 제출 파일을 생성합니다.
@@ -70,12 +70,12 @@ python -m venv .venv
 
 GPU 확인 결과가 `True`와 `NVIDIA GeForce RTX 4060 Laptop GPU`인지 확인합니다. 기본 실행 장치는 `cuda`이며 CUDA를 사용할 수 없으면 설치 확인 메시지와 함께 종료합니다. 작은 CPU 확인 실행에는 `--device cpu`를 지정할 수 있습니다.
 
-아래 경로를 본인의 외부 데이터 폴더와 실험 결과 폴더로 바꿉니다. `$validationFile`은 인기 상품 기준선 실행 때 생성한 파일입니다.
+프로젝트 루트에서 아래 경로를 사용합니다. `$validationFile`은 인기 상품 기준선 실행 때 생성한 파일입니다.
 
 ```powershell
-$datasetDir = "D:\datasets\amazon"
-$experimentDir = "D:\experiments"
-$validationFile = "D:\experiments\popularity\validation.csv"
+$datasetDir = ".\datasets"
+$experimentDir = ".\experiments"
+$validationFile = ".\experiments\popularity\validation.csv"
 ```
 
 ### 1. 5 epoch로 속도 확인
@@ -110,7 +110,7 @@ $validationFile = "D:\experiments\popularity\validation.csv"
 
 결과는 `final.pt`, `metrics.json`, `submission.csv`입니다. 제출 파일은 `test.csv`의 사용자 순서를 따르며, 사용자별로 중복 없는 상품 20개와 이미 본 상품 제외 여부를 검사합니다. Kaggle에는 이 단계에서 생성한 `submission.csv`를 업로드합니다. 재학습 지표의 `selection_recall_at_20`은 이전 검증에서 얻은 점수입니다.
 
-데이터와 실험 결과는 모두 위에서 지정한 외부 경로를 사용합니다. 각 LightGCN 실행에는 빈 출력 폴더 또는 새 폴더를 지정합니다. 데이터 다운로드, GPU 노트북에서의 실제 학습, Kaggle 제출은 각각 해당 환경에서 진행해야 합니다.
+`datasets/`와 `experiments/`는 Git에서 제외됩니다. 각 LightGCN 실행에는 빈 출력 폴더 또는 새 폴더를 지정합니다.
 
 ### 구현 검증
 

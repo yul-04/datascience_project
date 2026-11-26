@@ -1,4 +1,4 @@
-"""Train LightGCN on a held-out split, then refit to create a submission."""
+"""Train LightGCN or BPR-MF on a held-out split, then refit for submission."""
 
 import argparse
 import hashlib
@@ -157,13 +157,17 @@ def save_json(path, value):
 def save_checkpoint(path, model, config, epoch, data_hash, split_hash, score):
     temporary = path.with_suffix(".tmp")
     torch.save({
-        "model": "lightgcn", "config": config, "epoch": epoch,
+        "model": model_name(config), "config": config, "epoch": epoch,
         "num_users": NUM_USERS, "num_items": NUM_ITEMS,
         "data_hash": data_hash, "split_hash": split_hash,
         "recall_at_20": score,
         "state_dict": {key: value.detach().cpu() for key, value in model.state_dict().items()},
     }, temporary)
     temporary.replace(path)
+
+
+def model_name(config):
+    return "lightgcn" if config["layers"] else "bpr_mf"
 
 
 def initialize(interactions, config, device):
@@ -173,7 +177,7 @@ def initialize(interactions, config, device):
     rng = np.random.default_rng(config["seed"])
     pairs = pairs_array(interactions)
     known_keys = pairs[:, 0] * NUM_ITEMS + pairs[:, 1]
-    graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
+    graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device) if config["layers"] else None
     model = LightGCN(NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"])
     return model, optimizer, pairs, known_keys, rng
@@ -202,7 +206,7 @@ def train(args, interactions, data_hash, device):
     best_score, best_epoch, stale_checks = -1.0, 0, 0
     history = []
     metrics = {
-        "model": "lightgcn", "config": config, "device": str(device),
+        "model": model_name(config), "config": config, "device": str(device),
         "torch_version": str(torch.__version__), "data_hash": data_hash,
         "split_hash": split_hash, "validation_pairs": len(validation_pairs),
         "validation_users": len(validation_users), "training_pairs": len(pairs),
@@ -237,14 +241,14 @@ def train(args, interactions, data_hash, device):
 
 def submit(args, interactions, users, data_hash, device):
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    if checkpoint.get("model") != "lightgcn" or checkpoint.get("split_hash") is None:
-        raise ValueError("--checkpoint must be a LightGCN validation best.pt")
+    if checkpoint.get("model") not in ("lightgcn", "bpr_mf") or checkpoint.get("split_hash") is None:
+        raise ValueError("--checkpoint must be a LightGCN or BPR-MF validation best.pt")
     if checkpoint["data_hash"] != data_hash:
         raise ValueError("train.csv differs from the data used to select this checkpoint")
     config = checkpoint["config"]
     epochs = checkpoint["epoch"]
     model, optimizer, pairs, known_keys, rng = initialize(interactions, config, device)
-    metrics = {"model": "lightgcn", "stage": "full_train", "config": config,
+    metrics = {"model": model_name(config), "stage": "full_train", "config": config,
                "epochs": epochs, "data_hash": data_hash,
                "selection_recall_at_20": checkpoint["recall_at_20"],
                "split_hash": checkpoint["split_hash"], "history": []}
@@ -293,7 +297,8 @@ def main():
     training.add_argument("--seed", type=int, default=42)
     training.add_argument("--val-fraction", type=float, default=0.1)
     training.add_argument("--embedding-dim", type=positive_int, default=64)
-    training.add_argument("--layers", type=positive_int, default=3)
+    training.add_argument("--layers", type=int, default=3,
+                          help="Number of graph propagation layers (0 for BPR-MF)")
     training.add_argument("--batch-size", type=positive_int, default=4096)
     training.add_argument("--learning-rate", type=float, default=0.001)
     training.add_argument("--regularization", type=float, default=0.0001)
@@ -304,6 +309,8 @@ def main():
     submission.add_argument("--checkpoint", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "train":
+        if args.layers < 0:
+            parser.error("--layers must be nonnegative")
         if not 0 < args.val_fraction < 1:
             parser.error("--val-fraction must be between 0 and 1")
         if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
