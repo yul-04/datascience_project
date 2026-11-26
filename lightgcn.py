@@ -57,12 +57,13 @@ def build_graph(pairs, num_users, num_items, device):
 
 
 class LightGCN(nn.Module):
-    def __init__(self, num_users, num_items, embedding_dim, layers, graph):
+    def __init__(self, num_users, num_items, embedding_dim, layers, graph, item_bias=False):
         super().__init__()
         self.num_users = num_users
         self.layers = layers
         self.embedding = nn.Embedding(num_users + num_items, embedding_dim)
         nn.init.normal_(self.embedding.weight, std=0.1)
+        self.item_bias = nn.Parameter(torch.zeros(num_items)) if item_bias else None
         self.register_buffer("graph", graph, persistent=False)
 
     def forward(self):
@@ -81,7 +82,13 @@ class LightGCN(nn.Module):
         ).sum(dim=1)
         raw = self.embedding(torch.stack((users, positive + self.num_users,
                                          negative + self.num_users)))
-        penalty = raw.square().sum() / (2 * len(users))
+        penalty = raw.square().sum()
+        if self.item_bias is not None:
+            positive_bias = self.item_bias[positive]
+            negative_bias = self.item_bias[negative]
+            difference = difference + positive_bias - negative_bias
+            penalty = penalty + positive_bias.square().sum() + negative_bias.square().sum()
+        penalty = penalty / (2 * len(users))
         return F.softplus(-difference).mean() + regularization * penalty
 
 
@@ -126,6 +133,8 @@ def predict(model, users, seen, batch_size):
         batch_users = users[start:start + batch_size]
         indices = torch.tensor(batch_users, device=device)
         scores = user_vectors[indices] @ item_vectors.T
+        if model.item_bias is not None:
+            scores.add_(model.item_bias)
         mask_rows, mask_items = [], []
         for row, user in enumerate(batch_users):
             mask_rows.extend([row] * len(seen[user]))
@@ -178,7 +187,10 @@ def initialize(interactions, config, device):
     pairs = pairs_array(interactions)
     known_keys = pairs[:, 0] * NUM_ITEMS + pairs[:, 1]
     graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device) if config["layers"] else None
-    model = LightGCN(NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph).to(device)
+    model = LightGCN(
+        NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph,
+        item_bias=config.get("item_bias", False),
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"])
     return model, optimizer, pairs, known_keys, rng
 
@@ -200,7 +212,8 @@ def train(args, interactions, data_hash, device):
     split_hash = fingerprint(validation_pairs)
     write_csv(args.output_dir / "validation.csv", ("user_id", "item_id"), validation_pairs.tolist())
     config = {key: getattr(args, key) for key in (
-        "seed", "embedding_dim", "layers", "batch_size", "learning_rate", "regularization"
+        "seed", "embedding_dim", "layers", "batch_size", "learning_rate", "regularization",
+        "item_bias",
     )}
     model, optimizer, pairs, known_keys, rng = initialize(train_data, config, device)
     best_score, best_epoch, stale_checks = -1.0, 0, 0
@@ -302,6 +315,7 @@ def main():
     training.add_argument("--batch-size", type=positive_int, default=4096)
     training.add_argument("--learning-rate", type=float, default=0.001)
     training.add_argument("--regularization", type=float, default=0.0001)
+    training.add_argument("--item-bias", action="store_true", help="Learn an additive bias per item")
     training.add_argument("--epochs", type=positive_int, default=100)
     training.add_argument("--eval-every", type=positive_int, default=5)
     training.add_argument("--patience", type=positive_int, default=5,

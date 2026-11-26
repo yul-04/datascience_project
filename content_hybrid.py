@@ -78,6 +78,8 @@ def predict_hybrid(model, item_features, pairs, train, users, weights, batch_siz
         batch = users[start:start + batch_size]
         indices = torch.tensor(batch, device=device)
         collaborative = user_vectors[indices] @ item_vectors.T
+        if model.item_bias is not None:
+            collaborative.add_(model.item_bias)
         content = torch.from_numpy((user_features[batch] @ item_features_t).toarray()).to(device)
         mask = torch.zeros_like(collaborative, dtype=torch.bool)
         rows, items = [], []
@@ -131,13 +133,17 @@ def main():
     pairs = pairs_array(train)
     config = checkpoint["config"]
     graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
-    model = LightGCN(NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph).to(device)
+    model = LightGCN(
+        NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph,
+        item_bias=config.get("item_bias", False),
+    ).to(device)
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
     features, metadata_items = item_profiles(args.data_dir / "item_meta.jsonl")
     predictions = predict_hybrid(model, features, pairs, train, users, weights, args.batch_size)
     metrics = {
         "checkpoint": str(args.checkpoint), "checkpoint_epoch": checkpoint["epoch"],
+        "item_bias": config.get("item_bias", False),
         "split_hash": checkpoint["split_hash"], "data_hash": checkpoint["data_hash"],
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
