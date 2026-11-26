@@ -17,7 +17,7 @@ from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
 from lightgcn import positive_int, recall_at_20, save_json
 
 CONTENT_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 1.0)
-ITEM_CF_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 1.0)
+ITEM_CF_WEIGHTS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 1.0)
 ITEM_CF_SHRINKAGE = 10
 MILLISECONDS_PER_DAY = 86_400_000
 TITLE_WORD = re.compile(r"[^\W_]+")
@@ -113,6 +113,46 @@ def item_cf_matrices(pairs):
     return interactions, similarity
 
 
+def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
+    history_groups = {}
+    popularity_groups = {}
+    support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
+    rows = []
+    for user, base, blended in zip(users, predictions[0.0], predictions[0.20], strict=True):
+        targets = validation[user]
+        base_hits = targets.intersection(base)
+        blended_hits = targets.intersection(blended)
+        gained = blended_hits - base_hits
+        lost = base_hits - blended_hits
+        rows.append((user, " ".join(map(str, base)), " ".join(map(str, blended)),
+                     " ".join(map(str, sorted(gained))), " ".join(map(str, sorted(lost)))))
+
+        history_size = len(train[user])
+        history_label = "1–9" if history_size < 10 else "10–19" if history_size < 20 else "20–39" if history_size < 40 else "40+"
+        group = history_groups.setdefault(history_label, Counter())
+        group.update(users=1, targets=len(targets), recall_denominator=min(TOP_K, len(targets)),
+                     base_hits=len(base_hits), blended_hits=len(blended_hits),
+                     gained=len(gained), lost=len(lost))
+        for item in targets:
+            count = support[item]
+            label = "0–4" if count < 5 else "5–19" if count < 20 else "20–99" if count < 100 else "100+"
+            popularity_groups.setdefault(label, Counter()).update(
+                targets=1, base_hits=int(item in base_hits), blended_hits=int(item in blended_hits),
+                gained=int(item in gained), lost=int(item in lost),
+            )
+
+    write_csv(output_dir / "predictions.csv",
+              ("user_id", "base_top20", "item_cf_20_top20", "gained_items", "lost_items"), rows)
+    total = sum(history_groups.values(), Counter())
+    if total["blended_hits"] - total["base_hits"] != total["gained"] - total["lost"]:
+        raise ValueError("Item-item CF hit counts do not reconcile")
+    save_json(output_dir / "analysis.json", {
+        "total": total,
+        "user_groups_by_training_history_size": history_groups,
+        "item_groups_by_training_interaction_count": popularity_groups,
+    })
+
+
 @torch.no_grad()
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
                    item_bias_scale=1.0, item_cf=None):
@@ -167,6 +207,8 @@ def main():
                         help="Compare item bias strengths at 35%% content weight in validation")
     parser.add_argument("--item-cf", action="store_true",
                         help="Evaluate item-item CF alone and blended with the existing hybrid")
+    parser.add_argument("--analyze-item-cf", action="store_true",
+                        help="Save per-user predictions and hit changes for the 20%% blend")
     parser.add_argument("--item-cf-weight", type=float,
                         help="Item-item CF blend weight for full-data submission")
     args = parser.parse_args()
@@ -181,6 +223,8 @@ def main():
         parser.error("--item-bias-scales requires validation without recency and finite nonnegative scales")
     if args.item_cf and (not args.validation_file or args.half_life_days or args.item_bias_scales):
         parser.error("--item-cf requires validation with uniform profile weights and no bias sweep")
+    if args.analyze_item_cf and not args.item_cf:
+        parser.error("--analyze-item-cf requires --item-cf")
     if args.item_cf_weight is not None and (
         args.content_weight != 0.35 or args.half_life_days or not 0 <= args.item_cf_weight <= 1
     ):
@@ -243,6 +287,8 @@ def main():
             best=max(results, key=lambda row: row["recall_at_20"]), results=results,
         )
         args.output_dir.mkdir(parents=True, exist_ok=False)
+        if args.analyze_item_cf:
+            analyze_item_cf(args.output_dir, users, predictions, train, validation, pairs)
         for result in results:
             print(json.dumps(result), flush=True)
     elif args.item_bias_scales is not None:
