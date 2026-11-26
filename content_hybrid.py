@@ -157,33 +157,41 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None):
     item_features_t = item_features.T.tocsr()
-    user_vectors, item_vectors = model()
-    device = user_vectors.device
+    if model is None:
+        device = torch.device("cuda")
+    else:
+        user_vectors, item_vectors = model()
+        device = user_vectors.device
     predictions = {weight: [] for weight in weights}
     for start in range(0, len(users), batch_size):
         batch = users[start:start + batch_size]
-        indices = torch.tensor(batch, device=device)
-        collaborative = user_vectors[indices] @ item_vectors.T
-        if model.item_bias is not None:
-            collaborative.add_(model.item_bias, alpha=item_bias_scale)
+        if model is not None:
+            indices = torch.tensor(batch, device=device)
+            collaborative = user_vectors[indices] @ item_vectors.T
+            if model.item_bias is not None:
+                collaborative.add_(model.item_bias, alpha=item_bias_scale)
         content = torch.from_numpy((user_features[batch] @ item_features_t).toarray()).to(device)
-        mask = torch.zeros_like(collaborative, dtype=torch.bool)
+        mask = torch.zeros_like(content, dtype=torch.bool)
         rows, items = [], []
         for row, user in enumerate(batch):
             rows.extend([row] * len(train[user]))
             items.extend(train[user])
         mask[torch.tensor(rows, device=device), torch.tensor(items, device=device)] = True
         unseen_counts = (~mask).sum(dim=1, keepdim=True)
-        collaborative_z = standardize_unseen(collaborative.clone(), mask, unseen_counts)
+        if model is not None:
+            collaborative_z = standardize_unseen(collaborative.clone(), mask, unseen_counts)
         content_z = standardize_unseen(content, mask, unseen_counts)
         if item_cf is not None:
             interactions, similarity = item_cf
             cf_scores = torch.from_numpy((interactions[batch] @ similarity).toarray()).to(device)
             cf_scores = standardize_unseen(cf_scores, mask, unseen_counts)
-            hybrid = collaborative_z.lerp(content_z, 0.35)
+            if model is not None and fixed_item_cf_weight is None:
+                hybrid = collaborative_z.lerp(content_z, 0.35)
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if item_cf is not None:
+            if model is None:
+                scores = content_z.lerp(cf_scores, weight)
+            elif item_cf is not None:
                 if fixed_item_cf_weight is None:
                     scores = hybrid.lerp(cf_scores, weight)
                 else:
@@ -216,7 +224,14 @@ def main():
                         help="Item-item CF blend weight for full-data submission")
     parser.add_argument("--tune-content-with-item-cf", action="store_true",
                         help="Compare content weights at a fixed 15%% item-item CF weight")
+    parser.add_argument("--without-lightgcn", action="store_true",
+                        help="Evaluate mixtures of content and item-item CF in validation")
     args = parser.parse_args()
+    if args.without_lightgcn and (
+        not args.validation_file or args.item_cf or args.half_life_days
+        or args.item_bias_scales or args.tune_content_with_item_cf
+    ):
+        parser.error("--without-lightgcn requires standard validation mode")
     if args.content_weight is not None and not 0 <= args.content_weight <= 1:
         parser.error("--content-weight must be between 0 and 1")
     if not args.validation_file and args.half_life_days and len(args.half_life_days) != 1:
@@ -262,13 +277,15 @@ def main():
     config = checkpoint["config"]
     if args.item_bias_scales is not None and not config.get("item_bias", False):
         parser.error("--item-bias-scales requires a checkpoint trained with item bias")
-    graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
-    model = LightGCN(
-        NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph,
-        item_bias=config.get("item_bias", False),
-    ).to(device)
-    model.load_state_dict(checkpoint["state_dict"])
-    model.eval()
+    model = None
+    if not args.without_lightgcn:
+        graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
+        model = LightGCN(
+            NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph,
+            item_bias=config.get("item_bias", False),
+        ).to(device)
+        model.load_state_dict(checkpoint["state_dict"])
+        model.eval()
     features, metadata_items = item_profiles(args.data_dir / "item_meta.jsonl")
     half_lives = args.half_life_days or [None]
     if args.validation_file and args.half_life_days:
@@ -281,7 +298,25 @@ def main():
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
     }
-    if args.tune_content_with_item_cf:
+    if args.without_lightgcn:
+        profiles = user_profiles(features, pairs, None, None)
+        # Include the original CF-to-content ratio after dropping LightGCN.
+        relative_cf_weight = 0.15 / (0.15 + 0.85 * 0.35)
+        cf_weights = (0.0, 0.15, 0.25, relative_cf_weight, 0.5, 0.65, 0.8, 0.9, 1.0)
+        predictions = predict_hybrid(
+            None, features, profiles, train, users, cf_weights, args.batch_size,
+            item_cf=item_cf_matrices(pairs),
+        )
+        results = [
+            {"item_cf_weight": weight, **recall_at_20(users, predictions[weight], validation)}
+            for weight in cf_weights
+        ]
+        metrics.update(lightgcn_used=False, item_cf_shrinkage=ITEM_CF_SHRINKAGE,
+                       best=max(results, key=lambda row: row["recall_at_20"]), results=results)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        for result in results:
+            print(json.dumps(result), flush=True)
+    elif args.tune_content_with_item_cf:
         profiles = user_profiles(features, pairs, None, None)
         content_weights = (0.0, 0.15, 0.25, 0.35, 0.45)
         predictions = predict_hybrid(
