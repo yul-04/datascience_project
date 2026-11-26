@@ -155,7 +155,7 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 
 @torch.no_grad()
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
-                   item_bias_scale=1.0, item_cf=None):
+                   item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None):
     item_features_t = item_features.T.tocsr()
     user_vectors, item_vectors = model()
     device = user_vectors.device
@@ -184,7 +184,10 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
             if item_cf is not None:
-                scores = hybrid.lerp(cf_scores, weight)
+                if fixed_item_cf_weight is None:
+                    scores = hybrid.lerp(cf_scores, weight)
+                else:
+                    scores = collaborative_z.lerp(content_z, weight).lerp(cf_scores, fixed_item_cf_weight)
             else:
                 scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
             scores.masked_fill_(mask, -torch.inf)
@@ -211,6 +214,8 @@ def main():
                         help="Save per-user predictions and hit changes for the 20%% blend")
     parser.add_argument("--item-cf-weight", type=float,
                         help="Item-item CF blend weight for full-data submission")
+    parser.add_argument("--tune-content-with-item-cf", action="store_true",
+                        help="Compare content weights at a fixed 15%% item-item CF weight")
     args = parser.parse_args()
     if args.content_weight is not None and not 0 <= args.content_weight <= 1:
         parser.error("--content-weight must be between 0 and 1")
@@ -225,6 +230,10 @@ def main():
         parser.error("--item-cf requires validation with uniform profile weights and no bias sweep")
     if args.analyze_item_cf and not args.item_cf:
         parser.error("--analyze-item-cf requires --item-cf")
+    if args.tune_content_with_item_cf and (
+        not args.validation_file or args.item_cf or args.half_life_days or args.item_bias_scales
+    ):
+        parser.error("--tune-content-with-item-cf requires the standard validation mode")
     if args.item_cf_weight is not None and (
         args.content_weight != 0.35 or args.half_life_days or not 0 <= args.item_cf_weight <= 1
     ):
@@ -272,7 +281,23 @@ def main():
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
     }
-    if args.item_cf:
+    if args.tune_content_with_item_cf:
+        profiles = user_profiles(features, pairs, None, None)
+        content_weights = (0.0, 0.15, 0.25, 0.35, 0.45)
+        predictions = predict_hybrid(
+            model, features, profiles, train, users, content_weights, args.batch_size,
+            item_cf=item_cf_matrices(pairs), fixed_item_cf_weight=0.15,
+        )
+        results = [
+            {"content_weight_in_base": weight, **recall_at_20(users, predictions[weight], validation)}
+            for weight in content_weights
+        ]
+        metrics.update(item_cf_weight=0.15, item_cf_shrinkage=ITEM_CF_SHRINKAGE,
+                       best=max(results, key=lambda row: row["recall_at_20"]), results=results)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        for result in results:
+            print(json.dumps(result), flush=True)
+    elif args.item_cf:
         profiles = user_profiles(features, pairs, None, None)
         predictions = predict_hybrid(
             model, features, profiles, train, users, ITEM_CF_WEIGHTS, args.batch_size,
