@@ -93,7 +93,8 @@ def user_profiles(item_features, pairs, ages, half_life):
 
 
 @torch.no_grad()
-def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size):
+def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
+                   item_bias_scale=1.0):
     item_features_t = item_features.T.tocsr()
     user_vectors, item_vectors = model()
     device = user_vectors.device
@@ -103,7 +104,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         indices = torch.tensor(batch, device=device)
         collaborative = user_vectors[indices] @ item_vectors.T
         if model.item_bias is not None:
-            collaborative.add_(model.item_bias)
+            collaborative.add_(model.item_bias, alpha=item_bias_scale)
         content = torch.from_numpy((user_features[batch] @ item_features_t).toarray()).to(device)
         mask = torch.zeros_like(collaborative, dtype=torch.bool)
         rows, items = [], []
@@ -133,11 +134,18 @@ def main():
     parser.add_argument("--batch-size", type=positive_int, default=1024)
     parser.add_argument("--half-life-days", type=positive_int, nargs="+",
                         help="Recency half-lives for validation, or one half-life for submission")
+    parser.add_argument("--item-bias-scales", type=float, nargs="+",
+                        help="Compare item bias strengths at 35%% content weight in validation")
     args = parser.parse_args()
     if args.content_weight is not None and not 0 <= args.content_weight <= 1:
         parser.error("--content-weight must be between 0 and 1")
     if not args.validation_file and args.half_life_days and len(args.half_life_days) != 1:
         parser.error("Submission requires a single half-life")
+    if args.item_bias_scales is not None and (
+        not args.validation_file or args.half_life_days
+        or any(not np.isfinite(scale) or scale < 0 for scale in args.item_bias_scales)
+    ):
+        parser.error("--item-bias-scales requires validation without recency and finite nonnegative scales")
 
     start = time.perf_counter()
     torch.set_num_threads(4)
@@ -160,6 +168,8 @@ def main():
         train, users, weights = interactions, test_users, (args.content_weight,)
     pairs = pairs_array(train)
     config = checkpoint["config"]
+    if args.item_bias_scales is not None and not config.get("item_bias", False):
+        parser.error("--item-bias-scales requires a checkpoint trained with item bias")
     graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
     model = LightGCN(
         NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph,
@@ -179,7 +189,26 @@ def main():
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
     }
-    if args.validation_file:
+    if args.item_bias_scales is not None:
+        profiles = user_profiles(features, pairs, None, None)
+        results = []
+        for scale in dict.fromkeys((1.0, *args.item_bias_scales)):
+            blend_weights = (0.0, 0.35) if scale == 1.0 else (0.35,)
+            predictions = predict_hybrid(
+                model, features, profiles, train, users, blend_weights, args.batch_size,
+                item_bias_scale=scale,
+            )
+            if scale == 1.0 and recall_at_20(users, predictions[0.0], validation)["recall_at_20"] != checkpoint["recall_at_20"]:
+                raise ValueError("Checkpoint-only control did not reproduce the original validation score")
+            result = {
+                "item_bias_scale": scale, "content_weight": 0.35,
+                **recall_at_20(users, predictions[0.35], validation),
+            }
+            results.append(result)
+            print(json.dumps(result), flush=True)
+        metrics.update(best=max(results, key=lambda row: row["recall_at_20"]), results=results)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+    elif args.validation_file:
         results = []
         for half_life in half_lives:
             profiles = user_profiles(features, pairs, ages, half_life)
