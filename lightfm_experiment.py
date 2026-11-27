@@ -11,9 +11,9 @@ from torch import nn
 from torch.nn import functional as F
 
 from baseline import NUM_ITEMS, NUM_USERS, load_data
-from content_hybrid import hits_by_item_support, item_profiles
-from lightgcn import fingerprint, load_split, pairs_array, predict, recall_at_20
-from lightgcn import sample_negatives, save_json
+from content_hybrid import hits_by_item_support, item_cf_matrices, item_profiles, predict_hybrid
+from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array, predict, recall_at_20
+from lightgcn import positive_int, sample_negatives, save_json
 
 
 class FeatureMF(nn.Module):
@@ -66,6 +66,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("data-dir", "validation-file", "output-dir"):
         parser.add_argument(f"--{option}", type=Path, required=True)
+    parser.add_argument("--replace-content-checkpoint", type=Path)
+    parser.add_argument("--epochs", type=positive_int, default=80)
     args = parser.parse_args()
     if args.output_dir.exists():
         parser.error("Choose a new output directory")
@@ -82,16 +84,19 @@ def main():
     metrics = {
         "model": "lightfm_style_bpr", "factors": 64, "training_seed": 42,
         "data_hash": fingerprint(pairs_array(data)), "split_hash": fingerprint(pairs_array(validation)),
-        "epochs_requested": 80, "results": [], "best": {},
+        "epochs_requested": args.epochs, "results": [], "best": {},
     }
-    for name, features in (("id_only", None), ("id_and_metadata", metadata)):
+    variants = (("id_only", None), ("id_and_metadata", metadata))
+    if args.replace_content_checkpoint:
+        variants = (variants[1],)
+    for name, features in variants:
         torch.manual_seed(42)
         rng = np.random.default_rng(42)
         torch.cuda.reset_peak_memory_stats()
         model = FeatureMF(features, device).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
         start = time.perf_counter()
-        for epoch in range(1, 81):
+        for epoch in range(1, args.epochs + 1):
             model.train()
             shuffled = pairs[rng.permutation(len(pairs))]
             negative = sample_negatives(shuffled[:, 0], known_keys, NUM_ITEMS, rng)
@@ -101,7 +106,7 @@ def main():
                 loss = model.loss(batch)
                 loss.backward()
                 optimizer.step()
-            if epoch % 5:
+            if epoch % 5 and epoch != args.epochs:
                 continue
             predictions = predict(model, users, train, 1024)
             result = {
@@ -118,6 +123,30 @@ def main():
             }
             save_json(args.output_dir / "metrics.json", metrics)
             print(json.dumps(result), flush=True)
+        if args.replace_content_checkpoint:
+            checkpoint = torch.load(args.replace_content_checkpoint, map_location="cpu", weights_only=True)
+            config = checkpoint["config"]
+            if (checkpoint["model"] != "lightgcn" or config.get("item_bias", False)
+                    or checkpoint["split_hash"] != metrics["split_hash"]
+                    or checkpoint["data_hash"] != metrics["data_hash"]):
+                raise ValueError("A matching bias-free LightGCN checkpoint is required")
+            lightgcn = LightGCN(
+                NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"],
+                build_graph(pairs, NUM_USERS, NUM_ITEMS, device),
+            ).to(device)
+            lightgcn.load_state_dict(checkpoint["state_dict"])
+            lightgcn.eval()
+            prediction = predict_hybrid(
+                lightgcn, None, None, train, users, (0.15,), 1024,
+                item_cf=item_cf_matrices(pairs), content_model=model,
+            )[0.15]
+            metrics["replacement"] = {
+                "lightfm_epoch": args.epochs, "lightgcn_epoch": checkpoint["epoch"],
+                "lightfm_weight": 0.2975, "item_cf_weight": 0.15,
+                **recall_at_20(users, prediction, validation),
+            }
+            save_json(args.output_dir / "metrics.json", metrics)
+            print(json.dumps(metrics["replacement"]), flush=True)
         del model, optimizer
 
 

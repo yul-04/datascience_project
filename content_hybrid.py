@@ -186,8 +186,12 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 @torch.no_grad()
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
-                   joint_ease_weights=None, top_k=TOP_K, candidate_features=None):
-    item_features_t = item_features.T.tocsr()
+                   joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
+                   content_model=None):
+    if content_model is None:
+        item_features_t = item_features.T.tocsr()
+    else:
+        content_users, content_items = content_model()
     if model is None:
         device = torch.device("cuda")
     else:
@@ -196,12 +200,17 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
     predictions = {weight: [] for weight in weights}
     for start in range(0, len(users), batch_size):
         batch = users[start:start + batch_size]
+        indices = torch.tensor(batch, device=device)
         if model is not None:
-            indices = torch.tensor(batch, device=device)
             collaborative = user_vectors[indices] @ item_vectors.T
             if model.item_bias is not None:
                 collaborative.add_(model.item_bias, alpha=item_bias_scale)
-        content = torch.from_numpy((user_features[batch] @ item_features_t).toarray()).to(device)
+        if content_model is None:
+            content = torch.from_numpy((user_features[batch] @ item_features_t).toarray()).to(device)
+        else:
+            content = content_users[indices] @ content_items.T
+            if content_model.item_bias is not None:
+                content.add_(content_model.item_bias)
         mask = torch.zeros_like(content, dtype=torch.bool)
         rows, items = [], []
         for row, user in enumerate(batch):
