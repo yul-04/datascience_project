@@ -51,8 +51,11 @@ def recommend(model, interactions, users, batch_size, device):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("data-dir", "validation-file", "output-dir"):
+    for option in ("data-dir", "output-dir"):
         parser.add_argument(f"--{option}", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validation-file", type=Path)
+    mode.add_argument("--full-train", action="store_true")
     parser.add_argument("--baseline-candidates", type=Path)
     parser.add_argument("--epochs", type=positive_int, default=60)
     args = parser.parse_args()
@@ -64,7 +67,8 @@ def main():
     rng = np.random.default_rng(42)
     device = torch.device("cuda")
     data, _, _ = load_data(args.data_dir)
-    train, validation = load_split(data, args.validation_file, 42, 0.1)
+    train, validation = (load_split(data, args.validation_file, 42, 0.1)
+                         if args.validation_file else (data, {}))
     interactions = binary_interactions(pairs_array(train))
     training_users = np.flatnonzero(np.diff(interactions.indptr))
     users = sorted(user for user, targets in validation.items() if targets)
@@ -84,7 +88,8 @@ def main():
     kl_cap = 0.2
     metrics = {
         "model": "mult_vae", "data_hash": fingerprint(pairs_array(data)),
-        "split_hash": fingerprint(pairs_array(validation)), "training_seed": 42,
+        "split_hash": fingerprint(pairs_array(validation)) if args.validation_file else None,
+        "training_seed": 42,
         "encoder_hidden": 600, "latent_dim": 200, "batch_size": batch_size,
         "input_dropout": 0.5, "kl_cap": kl_cap, "kl_anneal_steps": anneal_steps,
         "epochs_requested": args.epochs, "results": [],
@@ -110,6 +115,11 @@ def main():
         train_seconds = time.perf_counter() - start
         if not np.isfinite(average_loss):
             raise ValueError("Nonfinite training loss")
+        if args.full_train:
+            result = {"epoch": epoch, "loss": average_loss, "train_seconds": train_seconds}
+            metrics["results"].append(result)
+            print(json.dumps(result), flush=True)
+            continue
         if epoch % 5 and epoch != 1 and epoch != args.epochs:
             continue
         start = time.perf_counter()
@@ -128,6 +138,10 @@ def main():
         metrics["peak_allocated_gib"] = torch.cuda.max_memory_allocated() / 2**30
         save_json(args.output_dir / "metrics.json", metrics)
         print(json.dumps(result), flush=True)
+    if args.full_train:
+        torch.save(model.state_dict(), args.output_dir / "final.pt")
+        metrics["peak_allocated_gib"] = torch.cuda.max_memory_allocated() / 2**30
+        save_json(args.output_dir / "metrics.json", metrics)
 
 
 if __name__ == "__main__":

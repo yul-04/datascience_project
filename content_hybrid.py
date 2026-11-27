@@ -187,7 +187,7 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
-                   content_model=None):
+                   content_model=None, mult_vae=None, ordering_scores=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -231,12 +231,29 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             cf_scores = standardize_unseen(cf_scores, mask, unseen_counts)
             if model is not None and fixed_item_cf_weight is None:
                 hybrid = collaborative_z.lerp(content_z, 0.35)
+            if mult_vae is not None:
+                history = torch.from_numpy(interactions[batch].toarray()).to(device)
+                vae_scores, _, _ = mult_vae(history)
+                vae_z = standardize_unseen(vae_scores, mask, unseen_counts)
+                hybrid = hybrid.lerp(cf_scores, 0.15)
+                if ordering_scores is not None:
+                    hybrid = hybrid.lerp(vae_z, 0.025)
             if joint_ease_weights is not None:
                 history = torch.from_numpy(interactions[batch].toarray()).to(device)
                 ease_z = standardize_unseen(history @ joint_ease_weights, mask, unseen_counts)
+        if ordering_scores is not None:
+            ordering_z = {
+                name: standardize_unseen(torch.from_numpy(source[batch].toarray()).to(device), mask, unseen_counts)
+                for name, source in ordering_scores.items()
+            }
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if joint_ease_weights is not None:
+            if ordering_scores is not None:
+                source, blend_weight = weight
+                scores = hybrid.clone() if blend_weight == 0 else hybrid.lerp(ordering_z[source], blend_weight)
+            elif mult_vae is not None:
+                scores = hybrid.lerp(vae_z, weight)
+            elif joint_ease_weights is not None:
                 cf_weight, ease_weight = weight
                 if ease_weight == 0:
                     scores = hybrid.lerp(cf_scores, cf_weight)
