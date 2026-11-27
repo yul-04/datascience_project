@@ -11,9 +11,9 @@ import torch
 from scipy.sparse import csr_matrix, vstack
 
 from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data, write_csv
-from content_hybrid import binary_interactions, item_cf_matrices, item_cf_similarity, item_profiles
+from content_hybrid import binary_interactions, hits_by_item_support, item_cf_matrices, item_cf_similarity, item_profiles
 from content_hybrid import predict_hybrid, user_profiles
-from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array, recall_at_20, save_json
+from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array, predict, recall_at_20, save_json
 from mult_vae import MultVAE
 
 
@@ -134,6 +134,8 @@ def main():
                         help="Compare source and candidate popularity normalization in item-item CF")
     parser.add_argument("--local-cf", action="store_true",
                         help="Compare review-order segments with shuffled segments in validation")
+    parser.add_argument("--xsimgcl-dir", type=Path,
+                        help="Validate XSimGCL in the current ensemble's LightGCN slot")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
@@ -170,6 +172,11 @@ def main():
         or args.ordering_cf_product or args.asymmetric_cf
     ):
         parser.error("--local-cf requires validation with review LightFM")
+    if args.xsimgcl_dir and (
+        args.submit or not args.review_lightfm_dir or args.weighted_cf or args.ordering_cf_product
+        or args.asymmetric_cf or args.local_cf
+    ):
+        parser.error("--xsimgcl-dir requires validation with review LightFM")
     if args.verified_purchase_boost is not None and (
         not args.submit or not args.review_lightfm_dir
         or not np.isfinite(args.verified_purchase_boost) or args.verified_purchase_boost < 0
@@ -267,6 +274,45 @@ def main():
     baseline = json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
     if baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash:
         raise ValueError("Baseline metrics do not match the validation data")
+    if args.xsimgcl_dir:
+        from xsimgcl import XSimGCL
+
+        xmetrics = json.loads((args.xsimgcl_dir / "metrics.json").read_text(encoding="utf-8"))
+        if xmetrics["split_hash"] != split_hash or xmetrics["data_hash"] != data_hash:
+            raise ValueError("XSimGCL checkpoint does not match the validation data")
+        model = XSimGCL(lightgcn.graph).to(device)
+        model.load_state_dict(torch.load(args.xsimgcl_dir / "best.pt", map_location="cpu", weights_only=True))
+        model.eval()
+        signals, _ = interaction_signals(args.data_dir, train, pairs)
+        users = sorted(user for user, items in validation.items() if items)
+        support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
+        weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
+        sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        results = {}
+        for name, collaborative in (("lightgcn", lightgcn), ("xsimgcl", model)):
+            solo = predict(collaborative, users, train, 1024)
+            blended = predict_hybrid(
+                collaborative, features, profiles, train, users, (0.10,), 1024,
+                item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources, review_model=review_model,
+            )[0.10]
+            results[name] = {
+                mode: {
+                    **recall_at_20(users, items, validation),
+                    "item_support_groups": hits_by_item_support(users, items, validation, support),
+                }
+                for mode, items in (("standalone", solo), ("ensemble", blended))
+            }
+        expected = next(r for r in baseline["results"] if r["source_exponent"] == 0.40)
+        if (results["lightgcn"]["ensemble"]["recall_at_20"] != expected["recall_at_20"]
+                or results["xsimgcl"]["standalone"]["recall_at_20"] != xmetrics["best"]["recall_at_20"]):
+            raise ValueError("XSimGCL checkpoint or ensemble control did not reproduce its recorded score")
+        args.output_dir.mkdir(parents=True)
+        save_json(args.output_dir / "metrics.json", {
+            "split_hash": split_hash, "data_hash": data_hash, "xsimgcl_epoch": xmetrics["best"]["epoch"],
+            "lightgcn_epoch": checkpoint["epoch"], "results": results,
+        })
+        print(json.dumps(results), flush=True)
+        return
     if args.local_cf:
         signals, _ = interaction_signals(args.data_dir, train, pairs)
         exponent = 0.40
