@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -25,6 +26,14 @@ class Factors:
 
     def __call__(self):
         return self.users, self.items
+
+
+def initialize_factors(device, seed=42):
+    torch.manual_seed(seed)
+    return Factors(
+        torch.empty((NUM_USERS, 64), device=device),
+        torch.randn((NUM_ITEMS, 64), device=device) * 0.01,
+    )
 
 
 def history_batches(matrix, device, batch_size=256, max_links=16384):
@@ -64,7 +73,15 @@ def main():
     parser.add_argument("--validation-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=positive_int, default=20)
+    parser.add_argument("--confidence", type=positive_int)
+    parser.add_argument("--regularization", type=float)
     args = parser.parse_args()
+    if (args.confidence is None) != (args.regularization is None):
+        parser.error("--confidence and --regularization must be provided together")
+    if args.regularization is not None and (
+        not math.isfinite(args.regularization) or args.regularization <= 0
+    ):
+        parser.error("--regularization must be finite and positive")
     if args.output_dir.exists():
         parser.error("Choose a new output directory")
 
@@ -87,12 +104,11 @@ def main():
         "training_pairs": len(pairs), "factors": 64, "seed": 42,
         "epochs_requested": args.epochs, "results": [],
     }
-    for confidence, regularization in ((10, 0.1), (10, 1.0), (40, 0.1), (40, 1.0)):
-        torch.manual_seed(42)
-        model = Factors(
-            torch.empty((NUM_USERS, 64), device=device),
-            torch.randn((NUM_ITEMS, 64), device=device) * 0.01,
-        )
+    settings = ((10, 0.1), (10, 1.0), (40, 0.1), (40, 1.0))
+    if args.confidence is not None:
+        settings = ((args.confidence, args.regularization),)
+    for confidence, regularization in settings:
+        model = initialize_factors(device)
         for epoch in range(1, args.epochs + 1):
             start = time.perf_counter()
             update_factors(model.items, model.users, user_batches, confidence, regularization)

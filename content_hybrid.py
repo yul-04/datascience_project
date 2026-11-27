@@ -14,8 +14,9 @@ from scipy.sparse import csr_matrix
 
 from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data, write_csv
 from ease import fit as fit_ease
+from implicit_als import history_batches, initialize_factors, update_factors
 from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
-from lightgcn import positive_int, recall_at_20, save_json
+from lightgcn import positive_int, predict, recall_at_20, save_json
 
 CONTENT_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 1.0)
 ITEM_CF_WEIGHTS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 1.0)
@@ -275,7 +276,15 @@ def main():
                         help="Compare item-item CF weights with and without a small EASE contribution")
     parser.add_argument("--rp3beta", action="store_true",
                         help="Evaluate RP3beta alone and in the 15%% blend slot")
+    parser.add_argument("--als-epochs", type=positive_int,
+                        help="Replace LightGCN with ALS (confidence 10, regularization 0.1) in validation")
     args = parser.parse_args()
+    if args.als_epochs is not None and (
+        not args.validation_file or args.item_cf or args.half_life_days or args.item_bias_scales
+        or args.tune_content_with_item_cf or args.without_lightgcn or args.ease_lambda is not None
+        or args.rp3beta
+    ):
+        parser.error("--als-epochs requires standard validation mode")
     if args.rp3beta and (
         not args.validation_file or args.item_cf or args.half_life_days or args.item_bias_scales
         or args.tune_content_with_item_cf or args.without_lightgcn or args.ease_lambda is not None
@@ -339,7 +348,17 @@ def main():
     if args.item_bias_scales is not None and not config.get("item_bias", False):
         parser.error("--item-bias-scales requires a checkpoint trained with item bias")
     model = None
-    if not args.without_lightgcn:
+    if args.als_epochs is not None:
+        interactions = binary_interactions(pairs)
+        user_batches = history_batches(interactions, device)
+        item_batches = history_batches(interactions.T.tocsr(), device)
+        model = initialize_factors(device)
+        with torch.inference_mode():
+            for _ in range(args.als_epochs):
+                update_factors(model.items, model.users, user_batches, 10, 0.1)
+                update_factors(model.users, model.items, item_batches, 10, 0.1)
+        del user_batches, item_batches
+    elif not args.without_lightgcn:
         graph = build_graph(pairs, NUM_USERS, NUM_ITEMS, device)
         model = LightGCN(
             NUM_USERS, NUM_ITEMS, config["embedding_dim"], config["layers"], graph,
@@ -359,7 +378,24 @@ def main():
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
     }
-    if args.rp3beta:
+    if args.als_epochs is not None:
+        profiles = user_profiles(features, pairs, None, None)
+        standalone = predict(model, users, train, args.batch_size)
+        blends = predict_hybrid(
+            model, features, profiles, train, users, (0.0, 0.15), args.batch_size,
+            item_cf=item_cf_matrices(pairs),
+        )
+        results = {
+            "als_only": recall_at_20(users, standalone, validation),
+            "als_content": recall_at_20(users, blends[0.0], validation),
+            "als_content_item_cf": recall_at_20(users, blends[0.15], validation),
+        }
+        metrics.update(collaborative_model="implicit_als", als_epochs=args.als_epochs,
+                       observed_confidence=10, als_regularization=0.1, als_factors=64,
+                       base_content_weight=0.35, item_cf_weight=0.15, results=results)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        print(json.dumps(results), flush=True)
+    elif args.rp3beta:
         profiles = user_profiles(features, pairs, None, None)
         interactions = binary_interactions(pairs)
         transitions, support = rp3_transitions(interactions)
