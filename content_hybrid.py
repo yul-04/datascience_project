@@ -13,6 +13,7 @@ import torch
 from scipy.sparse import csr_matrix
 
 from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data, write_csv
+from ease import fit as fit_ease
 from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
 from lightgcn import positive_int, recall_at_20, save_json
 
@@ -94,11 +95,15 @@ def user_profiles(item_features, pairs, ages, half_life):
     return normalize_rows(interactions @ item_features)
 
 
-def item_cf_matrices(pairs):
-    interactions = csr_matrix(
+def binary_interactions(pairs):
+    return csr_matrix(
         (np.ones(len(pairs), dtype=np.float32), (pairs[:, 0], pairs[:, 1])),
         shape=(NUM_USERS, NUM_ITEMS),
     )
+
+
+def item_cf_matrices(pairs):
+    interactions = binary_interactions(pairs)
     similarity = (interactions.T @ interactions).tocsr()
     support = similarity.diagonal()
     similarity.setdiag(0)
@@ -111,6 +116,29 @@ def item_cf_matrices(pairs):
             np.sqrt(support[item] * support[neighbors]) * (counts + ITEM_CF_SHRINKAGE)
         )
     return interactions, similarity
+
+
+def rp3_transitions(interactions):
+    user_degree = np.asarray(interactions.sum(axis=1)).ravel()
+    item_degree = np.asarray(interactions.sum(axis=0)).ravel()
+    user_to_item = interactions.multiply((1 / np.maximum(user_degree, 1))[:, None])
+    item_to_user = interactions.T.multiply((1 / np.maximum(item_degree, 1))[:, None])
+    transitions = (item_to_user.tocsr() @ user_to_item.tocsr()).tocsr()
+    return transitions, item_degree
+
+
+def hits_by_item_support(users, predictions, validation, support):
+    cuts = (5, 20, 100)
+    counts = {label: {"targets": 0, "hits": 0} for label in ("0–4", "5–19", "20–99", "100+")}
+    groups = np.searchsorted(cuts, support, side="right")
+    labels = list(counts)
+    for user, items in zip(users, predictions, strict=True):
+        recommended = set(items)
+        for item in validation[user]:
+            group = counts[labels[groups[item]]]
+            group["targets"] += 1
+            group["hits"] += int(item in recommended)
+    return counts
 
 
 def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
@@ -155,7 +183,8 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 
 @torch.no_grad()
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
-                   item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None):
+                   item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
+                   joint_ease_weights=None):
     item_features_t = item_features.T.tocsr()
     if model is None:
         device = torch.device("cuda")
@@ -183,13 +212,27 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         content_z = standardize_unseen(content, mask, unseen_counts)
         if item_cf is not None:
             interactions, similarity = item_cf
-            cf_scores = torch.from_numpy((interactions[batch] @ similarity).toarray()).to(device)
+            if isinstance(similarity, torch.Tensor):
+                history = torch.from_numpy(interactions[batch].toarray()).to(device)
+                cf_scores = history @ similarity
+            else:
+                cf_scores = torch.from_numpy((interactions[batch] @ similarity).toarray()).to(device)
             cf_scores = standardize_unseen(cf_scores, mask, unseen_counts)
             if model is not None and fixed_item_cf_weight is None:
                 hybrid = collaborative_z.lerp(content_z, 0.35)
+            if joint_ease_weights is not None:
+                history = torch.from_numpy(interactions[batch].toarray()).to(device)
+                ease_z = standardize_unseen(history @ joint_ease_weights, mask, unseen_counts)
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if model is None:
+            if joint_ease_weights is not None:
+                cf_weight, ease_weight = weight
+                if ease_weight == 0:
+                    scores = hybrid.lerp(cf_scores, cf_weight)
+                else:
+                    scores = hybrid.mul(1 - cf_weight - ease_weight)
+                    scores.add_(cf_scores, alpha=cf_weight).add_(ease_z, alpha=ease_weight)
+            elif model is None:
                 scores = content_z.lerp(cf_scores, weight)
             elif item_cf is not None:
                 if fixed_item_cf_weight is None:
@@ -226,7 +269,25 @@ def main():
                         help="Compare content weights at a fixed 15%% item-item CF weight")
     parser.add_argument("--without-lightgcn", action="store_true",
                         help="Evaluate mixtures of content and item-item CF in validation")
+    parser.add_argument("--ease-lambda", type=positive_int,
+                        help="Evaluate EASE in the 15%% blend slot instead of item-item CF")
+    parser.add_argument("--tune-item-cf-with-ease", action="store_true",
+                        help="Compare item-item CF weights with and without a small EASE contribution")
+    parser.add_argument("--rp3beta", action="store_true",
+                        help="Evaluate RP3beta alone and in the 15%% blend slot")
     args = parser.parse_args()
+    if args.rp3beta and (
+        not args.validation_file or args.item_cf or args.half_life_days or args.item_bias_scales
+        or args.tune_content_with_item_cf or args.without_lightgcn or args.ease_lambda is not None
+    ):
+        parser.error("--rp3beta requires standard validation mode")
+    if args.tune_item_cf_with_ease and args.ease_lambda is None:
+        parser.error("--tune-item-cf-with-ease requires --ease-lambda")
+    if args.ease_lambda is not None and (
+        not args.validation_file or args.item_cf or args.half_life_days or args.item_bias_scales
+        or args.tune_content_with_item_cf or args.without_lightgcn
+    ):
+        parser.error("--ease-lambda requires standard validation mode")
     if args.without_lightgcn and (
         not args.validation_file or args.item_cf or args.half_life_days
         or args.item_bias_scales or args.tune_content_with_item_cf
@@ -298,7 +359,75 @@ def main():
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
     }
-    if args.without_lightgcn:
+    if args.rp3beta:
+        profiles = user_profiles(features, pairs, None, None)
+        interactions = binary_interactions(pairs)
+        transitions, support = rp3_transitions(interactions)
+        control_items = predict_hybrid(
+            model, features, profiles, train, users, (0.15, 1.0), args.batch_size,
+            item_cf=item_cf_matrices(pairs),
+        )
+        controls = {
+            name: {
+                **recall_at_20(users, control_items[weight], validation),
+                "item_support_groups": hits_by_item_support(users, control_items[weight], validation, support),
+            }
+            for name, weight in (("item_cf_blend", 0.15), ("item_cf_only", 1.0))
+        }
+        results = []
+        for beta in (0.0, 0.1, 0.2, 0.4, 0.6):
+            # The omitted user start probability is constant across candidates for each user.
+            popularity_penalty = np.maximum(support, 1) ** -beta
+            similarity = transitions.multiply(popularity_penalty).tocsr()
+            predictions = predict_hybrid(
+                model, features, profiles, train, users, (0.15, 1.0), args.batch_size,
+                item_cf=(interactions, similarity),
+            )
+            for weight, items in predictions.items():
+                result = {
+                    "beta": beta, "rp3beta_weight": weight,
+                    **recall_at_20(users, items, validation),
+                    "item_support_groups": hits_by_item_support(users, items, validation, support),
+                }
+                results.append(result)
+                print(json.dumps(result), flush=True)
+        metrics.update(alpha=1.0, base_content_weight=0.35, controls=controls, results=results)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+    elif args.ease_lambda is not None:
+        profiles = user_profiles(features, pairs, None, None)
+        interactions = binary_interactions(pairs)
+        gram = torch.from_numpy((interactions.T @ interactions).toarray())
+        ease_weights = fit_ease(gram, args.ease_lambda)
+        del gram
+        if args.tune_item_cf_with_ease:
+            candidates = (
+                (0.10, 0.0), (0.125, 0.0), (0.15, 0.0), (0.175, 0.0), (0.20, 0.0),
+                (0.10, 0.025), (0.10, 0.05), (0.125, 0.025),
+                (0.15, 0.025), (0.15, 0.05), (0.175, 0.025),
+            )
+            predictions = predict_hybrid(
+                model, features, profiles, train, users, candidates, args.batch_size,
+                item_cf=item_cf_matrices(pairs), joint_ease_weights=ease_weights,
+            )
+            results = [
+                {"item_cf_weight": cf, "ease_weight": ease, **recall_at_20(users, items, validation)}
+                for (cf, ease), items in predictions.items()
+            ]
+        else:
+            predictions = predict_hybrid(
+                model, features, profiles, train, users, (0.0, 0.15, 1.0), args.batch_size,
+                item_cf=(interactions, ease_weights),
+            )
+            results = [
+                {"ease_weight": weight, **recall_at_20(users, items, validation)}
+                for weight, items in predictions.items()
+            ]
+        metrics.update(ease_lambda=args.ease_lambda, base_content_weight=0.35, results=results,
+                       peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        for result in results:
+            print(json.dumps(result), flush=True)
+    elif args.without_lightgcn:
         profiles = user_profiles(features, pairs, None, None)
         # Include the original CF-to-content ratio after dropping LightGCN.
         relative_cf_weight = 0.15 / (0.15 + 0.85 * 0.35)
