@@ -191,7 +191,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
-                   review_model=None):
+                   review_model=None, ordering_cf_product=False):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -261,9 +261,15 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             review_z = standardize_unseen(review_batch @ review_items.T, mask, unseen_counts)
         if review_vectors is not None or review_model is not None:
             ordering_baseline = hybrid.lerp(ordering_z["original_16"], 0.05)
+            if ordering_cf_product:
+                current_blend = ordering_baseline.lerp(review_z, 0.10)
+                product = ordering_z["original_16"].clamp_min(0) * cf_scores.clamp_min(0)
+                product_z = standardize_unseen(product, mask, unseen_counts)
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if review_vectors is not None or review_model is not None:
+            if ordering_cf_product:
+                scores = current_blend.lerp(product_z, weight)
+            elif review_vectors is not None or review_model is not None:
                 scores = ordering_baseline.lerp(review_z, weight)
             elif ordering_scores is not None:
                 source, blend_weight = weight

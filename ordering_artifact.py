@@ -117,6 +117,8 @@ def main():
     parser.add_argument("--review-lightfm-weight", type=float)
     parser.add_argument("--weighted-cf", action="store_true",
                         help="Compare rating and verified purchase weights in item-item CF")
+    parser.add_argument("--ordering-cf-product", action="store_true",
+                        help="Validate a product of positive ordering and item-item CF scores")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
@@ -138,6 +140,8 @@ def main():
         parser.error("Submission with review LightFM requires --review-lightfm-weight")
     if args.weighted_cf and (args.submit or not args.review_lightfm_dir):
         parser.error("--weighted-cf requires validation with --review-lightfm-dir")
+    if args.ordering_cf_product and (args.submit or not args.review_lightfm_dir or args.weighted_cf):
+        parser.error("--ordering-cf-product requires validation with review LightFM")
     if args.verified_purchase_boost is not None and (
         not args.submit or not args.review_lightfm_dir
         or not np.isfinite(args.verified_purchase_boost) or args.verified_purchase_boost < 0
@@ -234,6 +238,39 @@ def main():
     baseline = json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
     if baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash:
         raise ValueError("Baseline metrics do not match the validation data")
+    if args.ordering_cf_product:
+        signals, _ = interaction_signals(args.data_dir, train, pairs)
+        users = sorted(user for user, items in validation.items() if items)
+        predictions = predict_hybrid(
+            lightgcn, features, profiles, train, users, (0.0, 0.01, 0.025, 0.05, 0.075, 0.10), 1024,
+            item_cf=item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"]),
+            mult_vae=vae, ordering_scores={"original_16": neighbor_scores(order, interactions, 16)},
+            review_model=review_model, ordering_cf_product=True,
+        )
+        expected = next(r for r in baseline["results"] if r["signal"] == "verified_purchase" and r["boost"] == 0.5)
+        control = predictions[0.0]
+        if recall_at_20(users, control, validation)["recall_at_20"] != expected["recall_at_20"]:
+            raise ValueError("The zero-weight control did not reproduce the current baseline")
+        results = []
+        for weight, items in predictions.items():
+            gained = lost = 0
+            for user, before, after in zip(users, control, items, strict=True):
+                old_hits = validation[user].intersection(before)
+                new_hits = validation[user].intersection(after)
+                gained += len(new_hits - old_hits)
+                lost += len(old_hits - new_hits)
+            result = {
+                "product_weight": weight, **recall_at_20(users, items, validation),
+                "gained_hits": gained, "lost_hits": lost,
+            }
+            results.append(result)
+            print(json.dumps(result), flush=True)
+        args.output_dir.mkdir(parents=True)
+        save_json(args.output_dir / "metrics.json", {
+            "split_hash": split_hash, "data_hash": data_hash, "ordering_radius": 16,
+            "verified_purchase_boost": 0.5, "review_lightfm_weight": 0.10, "results": results,
+        })
+        return
     if args.weighted_cf:
         signals, distribution = interaction_signals(args.data_dir, train, pairs)
         print(json.dumps(distribution), flush=True)
