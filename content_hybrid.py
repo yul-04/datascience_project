@@ -109,11 +109,15 @@ def item_cf_matrices(pairs, interaction_weights=None, source_exponent=0.5):
     if interaction_weights is not None:
         # pairs_array orders unique pairs by user and item, matching the CSR data order.
         interactions.data[:] = interaction_weights
+    return interactions, item_cf_similarity(interactions, source_exponent)
+
+
+def item_cf_similarity(interactions, source_exponent):
     similarity = (interactions.T @ interactions).tocsr()
     support = similarity.diagonal()
     similarity.setdiag(0)
     similarity.eliminate_zeros()
-    for item in range(NUM_ITEMS):
+    for item in np.flatnonzero(np.diff(similarity.indptr)):
         start, end = similarity.indptr[item:item + 2]
         counts = similarity.data[start:end]
         neighbors = similarity.indices[start:end]
@@ -122,7 +126,7 @@ def item_cf_matrices(pairs, interaction_weights=None, source_exponent=0.5):
         else:
             scale = support[item] ** source_exponent * support[neighbors] ** (1 - source_exponent)
         counts *= counts / (scale * (counts + ITEM_CF_SHRINKAGE))
-    return interactions, similarity
+    return similarity
 
 
 def rp3_transitions(interactions):
@@ -193,7 +197,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
-                   review_model=None, ordering_cf_product=False):
+                   review_model=None, ordering_cf_product=False, local_cf_scores=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -267,9 +271,19 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 current_blend = ordering_baseline.lerp(review_z, 0.10)
                 product = ordering_z["original_16"].clamp_min(0) * cf_scores.clamp_min(0)
                 product_z = standardize_unseen(product, mask, unseen_counts)
+        if local_cf_scores is not None:
+            local_z = {
+                name: standardize_unseen(torch.from_numpy(source[batch].toarray()).to(device), mask, unseen_counts)
+                for name, source in local_cf_scores.items()
+            }
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if ordering_cf_product:
+            if local_cf_scores is not None:
+                source, local_weight = weight
+                mixed_cf = cf_scores.lerp(local_z[source], local_weight)
+                scores = collaborative_z.lerp(content_z, 0.35).lerp(mixed_cf, 0.15)
+                scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
+            elif ordering_cf_product:
                 scores = current_blend.lerp(product_z, weight)
             elif review_vectors is not None or review_model is not None:
                 scores = ordering_baseline.lerp(review_z, weight)

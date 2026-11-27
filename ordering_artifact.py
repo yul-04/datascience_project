@@ -8,10 +8,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, vstack
 
 from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data, write_csv
-from content_hybrid import binary_interactions, item_cf_matrices, item_profiles, predict_hybrid, user_profiles
+from content_hybrid import binary_interactions, item_cf_matrices, item_cf_similarity, item_profiles
+from content_hybrid import predict_hybrid, user_profiles
 from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array, recall_at_20, save_json
 from mult_vae import MultVAE
 
@@ -97,6 +98,16 @@ def interaction_signals(data_dir, train, pairs):
     }
 
 
+def local_cf(order, interactions, source_exponent, group_size=256, padding=128):
+    scores = []
+    for start in range(0, len(order), group_size):
+        stop = min(start + group_size, len(order))
+        neighborhood = order[max(0, start - padding):min(len(order), stop + padding)]
+        similarity = item_cf_similarity(interactions[neighborhood], source_exponent)
+        scores.append(interactions[order[start:stop]] @ similarity)
+    return vstack(scores, format="csr")[np.argsort(order)]
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -121,6 +132,8 @@ def main():
                         help="Validate a product of positive ordering and item-item CF scores")
     parser.add_argument("--asymmetric-cf", action="store_true",
                         help="Compare source and candidate popularity normalization in item-item CF")
+    parser.add_argument("--local-cf", action="store_true",
+                        help="Compare review-order segments with shuffled segments in validation")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
@@ -152,6 +165,11 @@ def main():
         args.submit or not args.review_lightfm_dir or args.weighted_cf or args.ordering_cf_product
     ):
         parser.error("--asymmetric-cf requires validation with review LightFM")
+    if args.local_cf and (
+        args.submit or not args.review_lightfm_dir or args.weighted_cf
+        or args.ordering_cf_product or args.asymmetric_cf
+    ):
+        parser.error("--local-cf requires validation with review LightFM")
     if args.verified_purchase_boost is not None and (
         not args.submit or not args.review_lightfm_dir
         or not np.isfinite(args.verified_purchase_boost) or args.verified_purchase_boost < 0
@@ -249,6 +267,35 @@ def main():
     baseline = json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
     if baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash:
         raise ValueError("Baseline metrics do not match the validation data")
+    if args.local_cf:
+        signals, _ = interaction_signals(args.data_dir, train, pairs)
+        exponent = 0.40
+        weighted = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=exponent)
+        shuffled = np.random.default_rng(42).permutation(order)
+        local = {name: local_cf(sequence, weighted[0], exponent)
+                 for name, sequence in (("original", order), ("shuffled", shuffled))}
+        users = sorted(user for user, items in validation.items() if items)
+        candidates = [("original", 0.0)]
+        candidates.extend((name, weight) for name in local for weight in (0.15, 0.30, 0.50))
+        predictions = predict_hybrid(
+            lightgcn, features, profiles, train, users, candidates, 1024,
+            item_cf=weighted, mult_vae=vae, review_model=review_model, local_cf_scores=local,
+            ordering_scores={"original_16": neighbor_scores(order, interactions, 16)},
+        )
+        results = [{"order": name, "local_cf_weight": weight, **recall_at_20(users, items, validation)}
+                   for (name, weight), items in predictions.items()]
+        expected = next(r for r in baseline["results"] if r["source_exponent"] == exponent)
+        if results[0]["recall_at_20"] != expected["recall_at_20"]:
+            raise ValueError("The global control did not reproduce the current baseline")
+        args.output_dir.mkdir(parents=True)
+        save_json(args.output_dir / "metrics.json", {
+            "split_hash": split_hash, "data_hash": data_hash, "cf_source_exponent": exponent,
+            "verified_purchase_boost": 0.5, "group_size": 256, "padding": 128,
+            "shuffle_seed": 42, "results": results,
+        })
+        for result in results:
+            print(json.dumps(result), flush=True)
+        return
     if args.asymmetric_cf:
         signals, _ = interaction_signals(args.data_dir, train, pairs)
         cf_weights = 1 + 0.5 * signals["verified_purchase"]
