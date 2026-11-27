@@ -17,6 +17,7 @@ from ease import fit as fit_ease
 from implicit_als import history_batches, initialize_factors, update_factors
 from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array
 from lightgcn import positive_int, predict, recall_at_20, save_json
+from slim import fit_slim
 
 CONTENT_WEIGHTS = (0.0, 0.05, 0.10, 0.20, 0.35, 0.50, 1.0)
 ITEM_CF_WEIGHTS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.35, 1.0)
@@ -278,7 +279,18 @@ def main():
                         help="Evaluate RP3beta alone and in the 15%% blend slot")
     parser.add_argument("--als-epochs", type=positive_int,
                         help="Replace LightGCN with ALS (confidence 10, regularization 0.1) in validation")
+    parser.add_argument("--slim", action="store_true",
+                        help="Evaluate SLIM alone and in the 15%% blend slot")
+    parser.add_argument("--slim-pilot-items", type=positive_int)
     args = parser.parse_args()
+    if args.slim and (
+        not args.validation_file or args.item_cf or args.half_life_days or args.item_bias_scales
+        or args.tune_content_with_item_cf or args.without_lightgcn or args.ease_lambda is not None
+        or args.rp3beta or args.als_epochs is not None
+    ):
+        parser.error("--slim requires standard validation mode")
+    if args.slim_pilot_items and (not args.slim or args.slim_pilot_items > NUM_ITEMS):
+        parser.error("--slim-pilot-items requires --slim and cannot exceed the catalog size")
     if args.als_epochs is not None and (
         not args.validation_file or args.item_cf or args.half_life_days or args.item_bias_scales
         or args.tune_content_with_item_cf or args.without_lightgcn or args.ease_lambda is not None
@@ -378,7 +390,28 @@ def main():
         "metadata_items": metadata_items, "nonempty_item_profiles": int((features.getnnz(axis=1) > 0).sum()),
         "feature_count": features.shape[1],
     }
-    if args.als_epochs is not None:
+    if args.slim:
+        start_fit = time.perf_counter()
+        interactions = binary_interactions(pairs)
+        similarity, fit_metrics = fit_slim(interactions, pilot_items=args.slim_pilot_items)
+        fit_metrics["fit_seconds"] = time.perf_counter() - start_fit
+        print(json.dumps(fit_metrics), flush=True)
+        metrics.update(slim_fit=fit_metrics)
+        if args.slim_pilot_items is None:
+            profiles = user_profiles(features, pairs, None, None)
+            predictions = predict_hybrid(
+                model, features, profiles, train, users, (0.0, 0.15, 1.0), args.batch_size,
+                item_cf=(interactions, similarity),
+            )
+            results = [
+                {"slim_weight": weight, **recall_at_20(users, items, validation)}
+                for weight, items in predictions.items()
+            ]
+            metrics.update(base_content_weight=0.35, results=results)
+            for result in results:
+                print(json.dumps(result), flush=True)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+    elif args.als_epochs is not None:
         profiles = user_profiles(features, pairs, None, None)
         standalone = predict(model, users, train, args.batch_size)
         blends = predict_hybrid(
