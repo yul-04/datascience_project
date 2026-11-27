@@ -1,7 +1,9 @@
 """Evaluate a review-order neighborhood against shuffled user positions."""
 
 import argparse
+import csv
 import json
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -67,6 +69,34 @@ def neighbor_scores(order, interactions, radius, taste_boosts=()):
     }
 
 
+def interaction_signals(data_dir, train, pairs):
+    ratings, purchases = {}, {}
+    with (data_dir / "train.csv").open(encoding="utf-8-sig", newline="") as source:
+        for row in csv.DictReader(source):
+            user, item = int(row["user_id"]), int(row["item_id"])
+            if item in train[user]:
+                rating = float(row["rating"])
+                if not np.isfinite(rating) or not 1 <= rating <= 5:
+                    raise ValueError(f"Invalid rating for ({user}, {item})")
+                ratings[user, item] = rating
+    with (data_dir / "train_reviews.jsonl").open(encoding="utf-8-sig") as source:
+        for line in source:
+            row = json.loads(line)
+            user, item = int(row["user_id"]), int(row["item_id"])
+            if item in train[user]:
+                verified = row["verified_purchase"]
+                if not isinstance(verified, bool):
+                    raise ValueError(f"Invalid purchase flag for ({user}, {item})")
+                purchases[user, item] = verified
+    rating = np.fromiter((ratings[u, i] for u, i in pairs), dtype=np.float32, count=len(pairs))
+    verified = np.fromiter((purchases[u, i] for u, i in pairs), dtype=np.float32, count=len(pairs))
+    return {"rating": (rating - 1) / 4, "verified_purchase": verified}, {
+        "rating_counts": {str(value): int(count) for value, count in Counter(rating).items()},
+        "verified_purchase_count": int(verified.sum()),
+        "training_pairs": len(pairs),
+    }
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -82,6 +112,13 @@ def main():
                         help="Compare shared-item cosine boosts with radius 16")
     parser.add_argument("--review-blend", action="store_true",
                         help="Validate review TF-IDF on top of the existing ordering blend")
+    parser.add_argument("--review-lightfm-dir", type=Path,
+                        help="Add review LightFM on top of the existing ordering blend")
+    parser.add_argument("--review-lightfm-weight", type=float)
+    parser.add_argument("--weighted-cf", action="store_true",
+                        help="Compare rating and verified purchase weights in item-item CF")
+    parser.add_argument("--verified-purchase-boost", type=float,
+                        help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
     if args.validation_file and args.baseline_metrics is None:
         parser.error("--baseline-metrics is required for validation")
@@ -91,6 +128,21 @@ def main():
         parser.error("--taste-grid requires validation without --fine-grid")
     if args.review_blend and (args.submit or args.fine_grid or args.taste_grid):
         parser.error("--review-blend requires standard validation mode")
+    if args.review_lightfm_dir and (args.fine_grid or args.taste_grid or args.review_blend):
+        parser.error("--review-lightfm-dir cannot be combined with validation sweeps")
+    if args.review_lightfm_weight is not None and (
+        not args.submit or not args.review_lightfm_dir or not 0 <= args.review_lightfm_weight <= 1
+    ):
+        parser.error("--review-lightfm-weight requires --submit and --review-lightfm-dir")
+    if args.submit and args.review_lightfm_dir and args.review_lightfm_weight is None:
+        parser.error("Submission with review LightFM requires --review-lightfm-weight")
+    if args.weighted_cf and (args.submit or not args.review_lightfm_dir):
+        parser.error("--weighted-cf requires validation with --review-lightfm-dir")
+    if args.verified_purchase_boost is not None and (
+        not args.submit or not args.review_lightfm_dir
+        or not np.isfinite(args.verified_purchase_boost) or args.verified_purchase_boost < 0
+    ):
+        parser.error("--verified-purchase-boost requires submission with review LightFM and a finite nonnegative boost")
     if args.output_dir.exists():
         parser.error("Choose a new output directory")
     torch.set_num_threads(4)
@@ -121,13 +173,41 @@ def main():
     profiles = user_profiles(features, pairs, None, None)
     interactions = binary_interactions(pairs)
     order, review_rows = review_user_order(args.data_dir / "train_reviews.jsonl", data, train)
+    review_model = None
+    review_metrics = {}
+    if args.review_lightfm_dir:
+        from lightfm_experiment import FeatureMF, metadata_with_reviews
+
+        lightfm = json.loads((args.review_lightfm_dir / "metrics.json").read_text(encoding="utf-8"))
+        if lightfm["split_hash"] != split_hash or lightfm["data_hash"] != data_hash:
+            raise ValueError("Review LightFM checkpoint does not match the selected data")
+        metadata, review_metrics = metadata_with_reviews(
+            args.data_dir, train, features, len(pairs), sum(map(len, validation.values())),
+        )
+        review_model = FeatureMF(metadata, device).to(device)
+        review_model.load_state_dict(torch.load(
+            args.review_lightfm_dir / "final.pt", map_location="cpu", weights_only=True,
+        ))
+        review_model.eval()
+        review_metrics.update(review_model="lightfm", lightfm_epoch=lightfm["results"][-1]["epoch"])
     if args.submit:
         source = "original_16"
-        selected = (source, 0.05)
+        selected = args.review_lightfm_weight if review_model is not None else (source, 0.05)
+        cf_weights = None
+        purchase_metrics = {}
+        if args.verified_purchase_boost is not None:
+            signals, distribution = interaction_signals(args.data_dir, train, pairs)
+            cf_weights = 1 + args.verified_purchase_boost * signals["verified_purchase"]
+            purchase_metrics = {
+                "verified_purchase_boost": args.verified_purchase_boost,
+                "verified_purchase_count": distribution["verified_purchase_count"],
+                "training_pairs": distribution["training_pairs"],
+            }
         predictions = predict_hybrid(
             lightgcn, features, profiles, train, test_users, (selected,), 1024,
-            item_cf=item_cf_matrices(pairs), mult_vae=vae,
+            item_cf=item_cf_matrices(pairs, cf_weights), mult_vae=vae,
             ordering_scores={source: neighbor_scores(order, interactions, 16)},
+            review_model=review_model,
         )[selected]
         rows = []
         for user, items in zip(test_users, predictions, strict=True):
@@ -142,29 +222,67 @@ def main():
         save_json(args.output_dir / "metrics.json", {
             "data_hash": data_hash, "split_hash": split_hash,
             "review_rows": review_rows, "ordered_users": len(order),
-            "ordering_weight": selected[1], "ordering_radius": 16,
+            "ordering_weight": 0.05, "ordering_radius": 16,
             "base_mult_vae_weight": 0.025, "lightgcn_epoch": checkpoint["epoch"],
             "mult_vae_epoch": vae_metrics["results"][-1]["epoch"], "submission_users": len(rows),
+            **review_metrics,
+            **purchase_metrics,
+            **({"review_lightfm_weight": args.review_lightfm_weight} if review_model is not None else {}),
         })
         print(f"Submission saved to {submission}", flush=True)
         return
     baseline = json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
     if baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash:
         raise ValueError("Baseline metrics do not match the validation data")
-    if args.review_blend:
-        from review_tfidf import review_features
+    if args.weighted_cf:
+        signals, distribution = interaction_signals(args.data_dir, train, pairs)
+        print(json.dumps(distribution), flush=True)
+        users = sorted(user for user, items in validation.items() if items)
+        sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        settings = [("uniform", 0.0, None)]
+        settings.extend((name, boost, 1 + boost * signal)
+                        for name, signal in signals.items() for boost in (0.25, 0.5))
+        results = []
+        for name, boost, weights in settings:
+            predictions = predict_hybrid(
+                lightgcn, features, profiles, train, users, (0.10,), 1024,
+                item_cf=item_cf_matrices(pairs, weights), mult_vae=vae,
+                ordering_scores=sources, review_model=review_model,
+            )[0.10]
+            result = {"signal": name, "boost": boost, **recall_at_20(users, predictions, validation)}
+            results.append(result)
+            print(json.dumps(result), flush=True)
+        expected = next(r for r in baseline["results"] if r["review_weight"] == 0.10)
+        if results[0]["recall_at_20"] != expected["recall_at_20"]:
+            raise ValueError("The uniform control did not reproduce the review LightFM blend")
+        args.output_dir.mkdir(parents=True)
+        save_json(args.output_dir / "metrics.json", {
+            "split_hash": split_hash, "data_hash": data_hash, "review_lightfm_weight": 0.10,
+            "distribution": distribution, "results": results,
+        })
+        return
+    if args.review_blend or args.review_lightfm_dir:
+        review_vectors = None
+        validation_count = sum(map(len, validation.values()))
+        standalone_recall = None
+        if args.review_lightfm_dir:
+            final = lightfm["results"][-1]
+            standalone_recall = final["recall_at_20"]
+        else:
+            from review_tfidf import review_features
 
-        review_items, included, excluded = review_features(args.data_dir / "train_reviews.jsonl", train)
-        if included != len(pairs) or excluded != sum(map(len, validation.values())):
-            raise ValueError("Review counts do not match the selected split")
-        review_users = user_profiles(review_items, pairs, None, None)
-        review_dense = torch.from_numpy(review_items.toarray()).to(device)
+            review_items, included, excluded = review_features(args.data_dir / "train_reviews.jsonl", train)
+            if included != len(pairs) or excluded != validation_count:
+                raise ValueError("Review counts do not match the selected split")
+            review_users = user_profiles(review_items, pairs, None, None)
+            review_vectors = (review_users, torch.from_numpy(review_items.toarray()).to(device))
+            review_metrics = {"training_reviews": included, "excluded_validation_reviews": excluded}
         users = sorted(user for user, items in validation.items() if items)
         predictions = predict_hybrid(
             lightgcn, features, profiles, train, users, (0.0, 0.025, 0.05, 0.075, 0.10, 1.0), 1024,
             item_cf=item_cf_matrices(pairs), mult_vae=vae,
             ordering_scores={"original_16": neighbor_scores(order, interactions, 16)},
-            review_vectors=(review_users, review_dense),
+            review_vectors=review_vectors, review_model=review_model,
         )
         expected = next(r for r in baseline["results"] if r["order"] == "original_16" and r["weight"] == 0.05)
         control = recall_at_20(users, predictions[0.0], validation)
@@ -174,10 +292,11 @@ def main():
             {"review_weight": weight, **recall_at_20(users, items, validation)}
             for weight, items in predictions.items()
         ]
+        if standalone_recall is not None and results[-1]["recall_at_20"] != standalone_recall:
+            raise ValueError("The standalone review LightFM control did not reproduce the checkpoint")
         args.output_dir.mkdir(parents=True)
         save_json(args.output_dir / "metrics.json", {
-            "split_hash": split_hash, "data_hash": data_hash, "training_reviews": included,
-            "excluded_validation_reviews": excluded, "results": results,
+            "split_hash": split_hash, "data_hash": data_hash, **review_metrics, "results": results,
         })
         for result in results:
             print(json.dumps(result), flush=True)

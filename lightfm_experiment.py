@@ -73,14 +73,33 @@ def strongest_review_terms(features, limit):
     return normalize_rows(csr_matrix((weights, columns, offsets), shape=features.shape))
 
 
+def metadata_with_reviews(data_dir, train, metadata, training_count, validation_count):
+    from review_tfidf import review_features
+
+    reviews, included, excluded = review_features(data_dir / "train_reviews.jsonl", train)
+    if included != training_count or excluded != validation_count:
+        raise ValueError("Review counts do not match the selected split")
+    limit = 64
+    combined = hstack((metadata, strongest_review_terms(reviews, limit)), format="csr")
+    return combined, {
+        "training_reviews": included, "excluded_validation_reviews": excluded,
+        "review_term_limit": limit, "review_vocabulary_size": reviews.shape[1],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("data-dir", "validation-file", "output-dir"):
+    for option in ("data-dir", "output-dir"):
         parser.add_argument(f"--{option}", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validation-file", type=Path)
+    mode.add_argument("--full-train", action="store_true")
     parser.add_argument("--replace-content-checkpoint", type=Path)
     parser.add_argument("--review-features", action="store_true")
     parser.add_argument("--epochs", type=positive_int, default=80)
     args = parser.parse_args()
+    if args.full_train and not args.review_features:
+        parser.error("--full-train requires --review-features")
     if args.review_features and args.replace_content_checkpoint:
         parser.error("--review-features is for standalone validation")
     if args.output_dir.exists():
@@ -88,7 +107,8 @@ def main():
     torch.set_num_threads(4)
     device = torch.device("cuda")
     data, _, _ = load_data(args.data_dir)
-    train, validation = load_split(data, args.validation_file, 42, 0.1)
+    train, validation = (load_split(data, args.validation_file, 42, 0.1)
+                         if args.validation_file else (data, {}))
     pairs = pairs_array(train)
     users = sorted(user for user, targets in validation.items() if targets)
     known_keys = pairs[:, 0] * NUM_ITEMS + pairs[:, 1]
@@ -97,22 +117,18 @@ def main():
     args.output_dir.mkdir(parents=True)
     metrics = {
         "model": "lightfm_style_bpr", "factors": 64, "training_seed": 42,
-        "data_hash": fingerprint(pairs_array(data)), "split_hash": fingerprint(pairs_array(validation)),
+        "data_hash": fingerprint(pairs_array(data)),
+        "split_hash": fingerprint(pairs_array(validation)) if args.validation_file else None,
         "epochs_requested": args.epochs, "results": [], "best": {},
     }
     variants = (("id_only", None), ("id_and_metadata", metadata))
     if args.review_features:
-        from review_tfidf import review_features
-
-        reviews, included, excluded = review_features(args.data_dir / "train_reviews.jsonl", train)
-        if included != len(pairs) or excluded != sum(map(len, validation.values())):
-            raise ValueError("Review counts do not match the selected split")
-        review_term_limit = 64
-        review_vectors = strongest_review_terms(reviews, review_term_limit)
-        variants = (("id_metadata_and_reviews", hstack((metadata, review_vectors), format="csr")),)
-        metrics.update(training_reviews=included, excluded_validation_reviews=excluded,
-                       review_term_limit=review_term_limit, review_vocabulary_size=reviews.shape[1])
-        print(f"Prepared {included} training reviews with up to {review_term_limit} terms per item", flush=True)
+        review_metadata, review_metrics = metadata_with_reviews(
+            args.data_dir, train, metadata, len(pairs), sum(map(len, validation.values())),
+        )
+        variants = (("id_metadata_and_reviews", review_metadata),)
+        metrics.update(review_metrics)
+        print(f"Prepared {metrics['training_reviews']} training reviews", flush=True)
     elif args.replace_content_checkpoint:
         variants = (variants[1],)
     for name, features in variants:
@@ -132,6 +148,15 @@ def main():
                 loss = model.loss(batch)
                 loss.backward()
                 optimizer.step()
+            if args.full_train:
+                if epoch % 5 == 0 or epoch == args.epochs:
+                    value = loss.detach().item()
+                    if not np.isfinite(value):
+                        raise ValueError("Nonfinite training loss")
+                    result = {"variant": name, "epoch": epoch, "last_batch_loss": value}
+                    metrics["results"].append(result)
+                    print(json.dumps(result), flush=True)
+                continue
             if epoch % 5 and epoch != args.epochs:
                 continue
             predictions = predict(model, users, train, 1024)
@@ -149,6 +174,9 @@ def main():
             }
             save_json(args.output_dir / "metrics.json", metrics)
             print(json.dumps(result), flush=True)
+        if args.review_features:
+            torch.save(model.state_dict(), args.output_dir / "final.pt")
+            save_json(args.output_dir / "metrics.json", metrics)
         if args.replace_content_checkpoint:
             checkpoint = torch.load(args.replace_content_checkpoint, map_location="cpu", weights_only=True)
             config = checkpoint["config"]

@@ -104,8 +104,11 @@ def binary_interactions(pairs):
     )
 
 
-def item_cf_matrices(pairs):
+def item_cf_matrices(pairs, interaction_weights=None):
     interactions = binary_interactions(pairs)
+    if interaction_weights is not None:
+        # pairs_array orders unique pairs by user and item, matching the CSR data order.
+        interactions.data[:] = interaction_weights
     similarity = (interactions.T @ interactions).tocsr()
     support = similarity.diagonal()
     similarity.setdiag(0)
@@ -187,7 +190,8 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
-                   content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None):
+                   content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
+                   review_model=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -198,6 +202,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         user_vectors, item_vectors = model()
         device = user_vectors.device
     predictions = {weight: [] for weight in weights}
+    if review_model is not None:
+        review_user_factors, review_item_factors = review_model()
     for start in range(0, len(users), batch_size):
         batch = users[start:start + batch_size]
         indices = torch.tensor(batch, device=device)
@@ -246,14 +252,18 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 name: standardize_unseen(torch.from_numpy(source[batch].toarray()).to(device), mask, unseen_counts)
                 for name, source in ordering_scores.items()
             }
-        if review_vectors is not None:
+        if review_model is not None:
+            review = review_user_factors[indices] @ review_item_factors.T + review_model.item_bias
+            review_z = standardize_unseen(review, mask, unseen_counts)
+        elif review_vectors is not None:
             review_users, review_items = review_vectors
             review_batch = torch.from_numpy(review_users[batch].toarray()).to(device)
             review_z = standardize_unseen(review_batch @ review_items.T, mask, unseen_counts)
+        if review_vectors is not None or review_model is not None:
             ordering_baseline = hybrid.lerp(ordering_z["original_16"], 0.05)
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if review_vectors is not None:
+            if review_vectors is not None or review_model is not None:
                 scores = ordering_baseline.lerp(review_z, weight)
             elif ordering_scores is not None:
                 source, blend_weight = weight
