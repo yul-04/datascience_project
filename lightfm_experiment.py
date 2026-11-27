@@ -7,11 +7,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.sparse import csr_matrix, hstack
 from torch import nn
 from torch.nn import functional as F
 
 from baseline import NUM_ITEMS, NUM_USERS, load_data
-from content_hybrid import hits_by_item_support, item_cf_matrices, item_profiles, predict_hybrid
+from content_hybrid import hits_by_item_support, item_cf_matrices, item_profiles, normalize_rows, predict_hybrid
 from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array, predict, recall_at_20
 from lightgcn import positive_int, sample_negatives, save_json
 
@@ -62,13 +63,26 @@ class FeatureMF(nn.Module):
         return F.softplus(-margin).mean() + 0.0001 * penalty
 
 
+def strongest_review_terms(features, limit):
+    columns, weights, offsets = [], [], [0]
+    for start, end in zip(features.indptr[:-1], features.indptr[1:], strict=True):
+        order = np.argsort(-features.data[start:end], kind="stable")[:limit] + start
+        columns.extend(features.indices[order])
+        weights.extend(features.data[order])
+        offsets.append(len(columns))
+    return normalize_rows(csr_matrix((weights, columns, offsets), shape=features.shape))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("data-dir", "validation-file", "output-dir"):
         parser.add_argument(f"--{option}", type=Path, required=True)
     parser.add_argument("--replace-content-checkpoint", type=Path)
+    parser.add_argument("--review-features", action="store_true")
     parser.add_argument("--epochs", type=positive_int, default=80)
     args = parser.parse_args()
+    if args.review_features and args.replace_content_checkpoint:
+        parser.error("--review-features is for standalone validation")
     if args.output_dir.exists():
         parser.error("Choose a new output directory")
     torch.set_num_threads(4)
@@ -87,7 +101,19 @@ def main():
         "epochs_requested": args.epochs, "results": [], "best": {},
     }
     variants = (("id_only", None), ("id_and_metadata", metadata))
-    if args.replace_content_checkpoint:
+    if args.review_features:
+        from review_tfidf import review_features
+
+        reviews, included, excluded = review_features(args.data_dir / "train_reviews.jsonl", train)
+        if included != len(pairs) or excluded != sum(map(len, validation.values())):
+            raise ValueError("Review counts do not match the selected split")
+        review_term_limit = 64
+        review_vectors = strongest_review_terms(reviews, review_term_limit)
+        variants = (("id_metadata_and_reviews", hstack((metadata, review_vectors), format="csr")),)
+        metrics.update(training_reviews=included, excluded_validation_reviews=excluded,
+                       review_term_limit=review_term_limit, review_vocabulary_size=reviews.shape[1])
+        print(f"Prepared {included} training reviews with up to {review_term_limit} terms per item", flush=True)
+    elif args.replace_content_checkpoint:
         variants = (variants[1],)
     for name, features in variants:
         torch.manual_seed(42)
