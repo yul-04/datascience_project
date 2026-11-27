@@ -104,7 +104,7 @@ def binary_interactions(pairs):
     )
 
 
-def item_cf_matrices(pairs, interaction_weights=None):
+def item_cf_matrices(pairs, interaction_weights=None, source_exponent=0.5):
     interactions = binary_interactions(pairs)
     if interaction_weights is not None:
         # pairs_array orders unique pairs by user and item, matching the CSR data order.
@@ -117,9 +117,11 @@ def item_cf_matrices(pairs, interaction_weights=None):
         start, end = similarity.indptr[item:item + 2]
         counts = similarity.data[start:end]
         neighbors = similarity.indices[start:end]
-        counts *= counts / (
-            np.sqrt(support[item] * support[neighbors]) * (counts + ITEM_CF_SHRINKAGE)
-        )
+        if source_exponent == 0.5:
+            scale = np.sqrt(support[item] * support[neighbors])
+        else:
+            scale = support[item] ** source_exponent * support[neighbors] ** (1 - source_exponent)
+        counts *= counts / (scale * (counts + ITEM_CF_SHRINKAGE))
     return interactions, similarity
 
 

@@ -119,9 +119,15 @@ def main():
                         help="Compare rating and verified purchase weights in item-item CF")
     parser.add_argument("--ordering-cf-product", action="store_true",
                         help="Validate a product of positive ordering and item-item CF scores")
+    parser.add_argument("--asymmetric-cf", action="store_true",
+                        help="Compare source and candidate popularity normalization in item-item CF")
+    parser.add_argument("--cf-source-exponent", type=float, default=0.5,
+                        help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if not 0 <= args.cf_source_exponent <= 1 or (not args.submit and args.cf_source_exponent != 0.5):
+        parser.error("--cf-source-exponent requires submission and a value from 0 to 1")
     if args.validation_file and args.baseline_metrics is None:
         parser.error("--baseline-metrics is required for validation")
     if args.fine_grid and args.submit:
@@ -142,6 +148,10 @@ def main():
         parser.error("--weighted-cf requires validation with --review-lightfm-dir")
     if args.ordering_cf_product and (args.submit or not args.review_lightfm_dir or args.weighted_cf):
         parser.error("--ordering-cf-product requires validation with review LightFM")
+    if args.asymmetric_cf and (
+        args.submit or not args.review_lightfm_dir or args.weighted_cf or args.ordering_cf_product
+    ):
+        parser.error("--asymmetric-cf requires validation with review LightFM")
     if args.verified_purchase_boost is not None and (
         not args.submit or not args.review_lightfm_dir
         or not np.isfinite(args.verified_purchase_boost) or args.verified_purchase_boost < 0
@@ -209,7 +219,7 @@ def main():
             }
         predictions = predict_hybrid(
             lightgcn, features, profiles, train, test_users, (selected,), 1024,
-            item_cf=item_cf_matrices(pairs, cf_weights), mult_vae=vae,
+            item_cf=item_cf_matrices(pairs, cf_weights, source_exponent=args.cf_source_exponent), mult_vae=vae,
             ordering_scores={source: neighbor_scores(order, interactions, 16)},
             review_model=review_model,
         )[selected]
@@ -227,6 +237,7 @@ def main():
             "data_hash": data_hash, "split_hash": split_hash,
             "review_rows": review_rows, "ordered_users": len(order),
             "ordering_weight": 0.05, "ordering_radius": 16,
+            "cf_source_exponent": args.cf_source_exponent,
             "base_mult_vae_weight": 0.025, "lightgcn_epoch": checkpoint["epoch"],
             "mult_vae_epoch": vae_metrics["results"][-1]["epoch"], "submission_users": len(rows),
             **review_metrics,
@@ -238,6 +249,30 @@ def main():
     baseline = json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
     if baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash:
         raise ValueError("Baseline metrics do not match the validation data")
+    if args.asymmetric_cf:
+        signals, _ = interaction_signals(args.data_dir, train, pairs)
+        cf_weights = 1 + 0.5 * signals["verified_purchase"]
+        users = sorted(user for user, items in validation.items() if items)
+        sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        expected = next(r for r in baseline["results"] if r["signal"] == "verified_purchase" and r["boost"] == 0.5)
+        results = []
+        for exponent in (0.50, 0.25, 0.40, 0.60, 0.75):
+            predictions = predict_hybrid(
+                lightgcn, features, profiles, train, users, (0.10,), 1024,
+                item_cf=item_cf_matrices(pairs, cf_weights, source_exponent=exponent),
+                mult_vae=vae, ordering_scores=sources, review_model=review_model,
+            )[0.10]
+            result = {"source_exponent": exponent, **recall_at_20(users, predictions, validation)}
+            if exponent == 0.50 and result["recall_at_20"] != expected["recall_at_20"]:
+                raise ValueError("The symmetric control did not reproduce the current baseline")
+            results.append(result)
+            print(json.dumps(result), flush=True)
+        args.output_dir.mkdir(parents=True)
+        save_json(args.output_dir / "metrics.json", {
+            "split_hash": split_hash, "data_hash": data_hash, "verified_purchase_boost": 0.5,
+            "review_lightfm_weight": 0.10, "results": results,
+        })
+        return
     if args.ordering_cf_product:
         signals, _ = interaction_signals(args.data_dir, train, pairs)
         users = sorted(user for user, items in validation.items() if items)
