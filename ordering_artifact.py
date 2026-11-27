@@ -80,6 +80,8 @@ def main():
                         help="Compare radii 8–32 and blend weights 2.5–10% in validation")
     parser.add_argument("--taste-grid", action="store_true",
                         help="Compare shared-item cosine boosts with radius 16")
+    parser.add_argument("--review-blend", action="store_true",
+                        help="Validate review TF-IDF on top of the existing ordering blend")
     args = parser.parse_args()
     if args.validation_file and args.baseline_metrics is None:
         parser.error("--baseline-metrics is required for validation")
@@ -87,6 +89,8 @@ def main():
         parser.error("--fine-grid requires validation")
     if args.taste_grid and (args.submit or args.fine_grid):
         parser.error("--taste-grid requires validation without --fine-grid")
+    if args.review_blend and (args.submit or args.fine_grid or args.taste_grid):
+        parser.error("--review-blend requires standard validation mode")
     if args.output_dir.exists():
         parser.error("Choose a new output directory")
     torch.set_num_threads(4)
@@ -147,6 +151,37 @@ def main():
     baseline = json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
     if baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash:
         raise ValueError("Baseline metrics do not match the validation data")
+    if args.review_blend:
+        from review_tfidf import review_features
+
+        review_items, included, excluded = review_features(args.data_dir / "train_reviews.jsonl", train)
+        if included != len(pairs) or excluded != sum(map(len, validation.values())):
+            raise ValueError("Review counts do not match the selected split")
+        review_users = user_profiles(review_items, pairs, None, None)
+        review_dense = torch.from_numpy(review_items.toarray()).to(device)
+        users = sorted(user for user, items in validation.items() if items)
+        predictions = predict_hybrid(
+            lightgcn, features, profiles, train, users, (0.0, 0.025, 0.05, 0.075, 0.10, 1.0), 1024,
+            item_cf=item_cf_matrices(pairs), mult_vae=vae,
+            ordering_scores={"original_16": neighbor_scores(order, interactions, 16)},
+            review_vectors=(review_users, review_dense),
+        )
+        expected = next(r for r in baseline["results"] if r["order"] == "original_16" and r["weight"] == 0.05)
+        control = recall_at_20(users, predictions[0.0], validation)
+        if control["recall_at_20"] != expected["recall_at_20"]:
+            raise ValueError("The zero-weight control did not reproduce the ordering baseline")
+        results = [
+            {"review_weight": weight, **recall_at_20(users, items, validation)}
+            for weight, items in predictions.items()
+        ]
+        args.output_dir.mkdir(parents=True)
+        save_json(args.output_dir / "metrics.json", {
+            "split_hash": split_hash, "data_hash": data_hash, "training_reviews": included,
+            "excluded_validation_reviews": excluded, "results": results,
+        })
+        for result in results:
+            print(json.dumps(result), flush=True)
+        return
     if args.taste_grid:
         boosts = neighbor_scores(order, interactions, 16, taste_boosts=(0, 4, 12, 32))
         sources = {"original_16": boosts.pop(0)}

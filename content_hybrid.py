@@ -187,7 +187,7 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
-                   content_model=None, mult_vae=None, ordering_scores=None):
+                   content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -246,9 +246,16 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 name: standardize_unseen(torch.from_numpy(source[batch].toarray()).to(device), mask, unseen_counts)
                 for name, source in ordering_scores.items()
             }
+        if review_vectors is not None:
+            review_users, review_items = review_vectors
+            review_batch = torch.from_numpy(review_users[batch].toarray()).to(device)
+            review_z = standardize_unseen(review_batch @ review_items.T, mask, unseen_counts)
+            ordering_baseline = hybrid.lerp(ordering_z["original_16"], 0.05)
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if ordering_scores is not None:
+            if review_vectors is not None:
+                scores = ordering_baseline.lerp(review_z, weight)
+            elif ordering_scores is not None:
                 source, blend_weight = weight
                 scores = hybrid.clone() if blend_weight == 0 else hybrid.lerp(ordering_z[source], blend_weight)
             elif mult_vae is not None:
