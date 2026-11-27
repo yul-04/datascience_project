@@ -54,8 +54,11 @@ class XSimGCL(LightGCN):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("data-dir", "validation-file", "output-dir"):
+    for name in ("data-dir", "output-dir"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validation-file", type=Path)
+    mode.add_argument("--full-train", action="store_true")
     parser.add_argument("--epochs", type=positive_int, default=40)
     args = parser.parse_args()
     if args.output_dir.exists():
@@ -65,7 +68,8 @@ def main():
     rng = np.random.default_rng(42)
     device = torch.device("cuda")
     data, _, _ = load_data(args.data_dir)
-    train, validation = load_split(data, args.validation_file, 42, 0.1)
+    train, validation = (load_split(data, args.validation_file, 42, 0.1)
+                         if args.validation_file else (data, {}))
     pairs = pairs_array(train)
     known_keys = pairs[:, 0] * NUM_ITEMS + pairs[:, 1]
     support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
@@ -76,14 +80,15 @@ def main():
     config = {"batch_size": 4096, "regularization": 0.0001}
     metrics = {
         "model": "xsimgcl", "data_hash": fingerprint(pairs_array(data)),
-        "split_hash": fingerprint(pairs_array(validation)), "epochs_requested": args.epochs,
+        "split_hash": fingerprint(pairs_array(validation)) if args.validation_file else None,
+        "epochs_requested": args.epochs,
         "seed": 42, "embedding_dim": 64, "layers": 3, "contrast_layer": 1,
         "epsilon": 0.1, "contrast_weight": 0.2, "temperature": 0.2, "history": [],
     }
     args.output_dir.mkdir(parents=True)
     for epoch in range(1, args.epochs + 1):
         result = epoch_record(model, optimizer, pairs, known_keys, rng, config, device, epoch)
-        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
+        if args.validation_file and (epoch == 1 or epoch % 5 == 0 or epoch == args.epochs):
             predictions = predict(model, users, train, 1024)
             result.update(recall_at_20(users, predictions, validation))
             if "best" not in metrics or result["recall_at_20"] > metrics["best"]["recall_at_20"]:
@@ -92,9 +97,13 @@ def main():
                 )}
                 torch.save(model.state_dict(), args.output_dir / "best.pt")
             print(json.dumps(result), flush=True)
+        elif args.full_train and (epoch == 1 or epoch % 5 == 0 or epoch == args.epochs):
+            print(json.dumps(result), flush=True)
         metrics["history"].append(result)
         metrics["peak_allocated_gib"] = torch.cuda.max_memory_allocated() / 2**30
         save_json(args.output_dir / "metrics.json", metrics)
+    if args.full_train:
+        torch.save(model.state_dict(), args.output_dir / "final.pt")
 
 
 if __name__ == "__main__":

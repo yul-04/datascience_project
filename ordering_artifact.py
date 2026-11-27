@@ -136,11 +136,21 @@ def main():
                         help="Compare review-order segments with shuffled segments in validation")
     parser.add_argument("--xsimgcl-dir", type=Path,
                         help="Validate XSimGCL in the current ensemble's LightGCN slot")
+    parser.add_argument("--xsimgcl-mix", action="store_true",
+                        help="Compare mixtures of LightGCN and XSimGCL inside the collaborative slot")
+    parser.add_argument("--xsimgcl-weight", type=float,
+                        help="XSimGCL fraction of the collaborative score for submission")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.xsimgcl_mix and not args.xsimgcl_dir:
+        parser.error("--xsimgcl-mix requires --xsimgcl-dir")
+    if args.xsimgcl_weight is not None and (
+        not args.submit or not args.xsimgcl_dir or not 0 <= args.xsimgcl_weight <= 1
+    ):
+        parser.error("--xsimgcl-weight requires submission with an XSimGCL checkpoint")
     if not 0 <= args.cf_source_exponent <= 1 or (not args.submit and args.cf_source_exponent != 0.5):
         parser.error("--cf-source-exponent requires submission and a value from 0 to 1")
     if args.validation_file and args.baseline_metrics is None:
@@ -173,10 +183,14 @@ def main():
     ):
         parser.error("--local-cf requires validation with review LightFM")
     if args.xsimgcl_dir and (
-        args.submit or not args.review_lightfm_dir or args.weighted_cf or args.ordering_cf_product
+        not args.review_lightfm_dir or args.weighted_cf or args.ordering_cf_product
         or args.asymmetric_cf or args.local_cf
     ):
-        parser.error("--xsimgcl-dir requires validation with review LightFM")
+        parser.error("--xsimgcl-dir requires review LightFM")
+    if args.submit and args.xsimgcl_dir and (args.xsimgcl_weight is None or args.xsimgcl_mix):
+        parser.error("XSimGCL submission requires --xsimgcl-weight")
+    if args.xsimgcl_weight is not None and args.review_lightfm_weight != 0.10:
+        parser.error("XSimGCL submission requires the established 10% review LightFM weight")
     if args.verified_purchase_boost is not None and (
         not args.submit or not args.review_lightfm_dir
         or not np.isfinite(args.verified_purchase_boost) or args.verified_purchase_boost < 0
@@ -232,6 +246,22 @@ def main():
     if args.submit:
         source = "original_16"
         selected = args.review_lightfm_weight if review_model is not None else (source, 0.05)
+        xsimgcl_model = None
+        xsimgcl_metrics = {}
+        if args.xsimgcl_dir:
+            from xsimgcl import XSimGCL
+
+            trained = json.loads((args.xsimgcl_dir / "metrics.json").read_text(encoding="utf-8"))
+            if trained["model"] != "xsimgcl" or trained["split_hash"] is not None or trained["data_hash"] != data_hash:
+                raise ValueError("A full-data XSimGCL checkpoint is required")
+            xsimgcl_model = XSimGCL(lightgcn.graph).to(device)
+            xsimgcl_model.load_state_dict(torch.load(
+                args.xsimgcl_dir / "final.pt", map_location="cpu", weights_only=True,
+            ))
+            xsimgcl_model.eval()
+            selected = args.xsimgcl_weight
+            xsimgcl_metrics = {"xsimgcl_weight_in_collaborative": selected,
+                               "xsimgcl_epoch": trained["history"][-1]["epoch"]}
         cf_weights = None
         purchase_metrics = {}
         if args.verified_purchase_boost is not None:
@@ -247,6 +277,7 @@ def main():
             item_cf=item_cf_matrices(pairs, cf_weights, source_exponent=args.cf_source_exponent), mult_vae=vae,
             ordering_scores={source: neighbor_scores(order, interactions, 16)},
             review_model=review_model,
+            alternate_collaborative=xsimgcl_model,
         )[selected]
         rows = []
         for user, items in zip(test_users, predictions, strict=True):
@@ -267,6 +298,7 @@ def main():
             "mult_vae_epoch": vae_metrics["results"][-1]["epoch"], "submission_users": len(rows),
             **review_metrics,
             **purchase_metrics,
+            **xsimgcl_metrics,
             **({"review_lightfm_weight": args.review_lightfm_weight} if review_model is not None else {}),
         })
         print(f"Submission saved to {submission}", flush=True)
@@ -288,6 +320,28 @@ def main():
         support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
         weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
         sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        expected = next(r for r in baseline["results"] if r["source_exponent"] == 0.40)
+        if args.xsimgcl_mix:
+            predictions = predict_hybrid(
+                lightgcn, features, profiles, train, users, (0.0, 0.10, 0.25, 0.50, 0.75, 1.0), 1024,
+                item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources, review_model=review_model,
+                alternate_collaborative=model,
+            )
+            results = [
+                {"xsimgcl_weight_in_collaborative": weight, **recall_at_20(users, items, validation),
+                 "item_support_groups": hits_by_item_support(users, items, validation, support)}
+                for weight, items in predictions.items()
+            ]
+            if results[0]["recall_at_20"] != expected["recall_at_20"]:
+                raise ValueError("The LightGCN control did not reproduce the current baseline")
+            args.output_dir.mkdir(parents=True)
+            save_json(args.output_dir / "metrics.json", {
+                "split_hash": split_hash, "data_hash": data_hash, "xsimgcl_epoch": xmetrics["best"]["epoch"],
+                "lightgcn_epoch": checkpoint["epoch"], "results": results,
+            })
+            for result in results:
+                print(json.dumps(result), flush=True)
+            return
         results = {}
         for name, collaborative in (("lightgcn", lightgcn), ("xsimgcl", model)):
             solo = predict(collaborative, users, train, 1024)
@@ -302,7 +356,6 @@ def main():
                 }
                 for mode, items in (("standalone", solo), ("ensemble", blended))
             }
-        expected = next(r for r in baseline["results"] if r["source_exponent"] == 0.40)
         if (results["lightgcn"]["ensemble"]["recall_at_20"] != expected["recall_at_20"]
                 or results["xsimgcl"]["standalone"]["recall_at_20"] != xmetrics["best"]["recall_at_20"]):
             raise ValueError("XSimGCL checkpoint or ensemble control did not reproduce its recorded score")

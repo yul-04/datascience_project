@@ -197,7 +197,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
-                   review_model=None, ordering_cf_product=False, local_cf_scores=None):
+                   review_model=None, ordering_cf_product=False, local_cf_scores=None,
+                   alternate_collaborative=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -210,6 +211,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
     predictions = {weight: [] for weight in weights}
     if review_model is not None:
         review_user_factors, review_item_factors = review_model()
+    if alternate_collaborative is not None:
+        alternate_users, alternate_items = alternate_collaborative()
     for start in range(0, len(users), batch_size):
         batch = users[start:start + batch_size]
         indices = torch.tensor(batch, device=device)
@@ -232,6 +235,9 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         unseen_counts = (~mask).sum(dim=1, keepdim=True)
         if model is not None:
             collaborative_z = standardize_unseen(collaborative.clone(), mask, unseen_counts)
+        if alternate_collaborative is not None:
+            alternate_scores = alternate_users[indices] @ alternate_items.T
+            alternate_z = standardize_unseen(alternate_scores, mask, unseen_counts)
         content_z = standardize_unseen(content, mask, unseen_counts)
         if item_cf is not None:
             interactions, similarity = item_cf
@@ -278,7 +284,11 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             }
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if local_cf_scores is not None:
+            if alternate_collaborative is not None:
+                combined = collaborative_z if weight == 0 else alternate_z if weight == 1 else collaborative_z.lerp(alternate_z, weight)
+                scores = combined.lerp(content_z, 0.35).lerp(cf_scores, 0.15)
+                scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
+            elif local_cf_scores is not None:
                 source, local_weight = weight
                 mixed_cf = cf_scores.lerp(local_z[source], local_weight)
                 scores = collaborative_z.lerp(content_z, 0.35).lerp(mixed_cf, 0.15)
