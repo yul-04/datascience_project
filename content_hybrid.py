@@ -186,7 +186,7 @@ def analyze_item_cf(output_dir, users, predictions, train, validation, pairs):
 @torch.no_grad()
 def predict_hybrid(model, item_features, user_features, train, users, weights, batch_size,
                    item_bias_scale=1.0, item_cf=None, fixed_item_cf_weight=None,
-                   joint_ease_weights=None):
+                   joint_ease_weights=None, top_k=TOP_K):
     item_features_t = item_features.T.tocsr()
     if model is None:
         device = torch.device("cuda")
@@ -244,7 +244,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             else:
                 scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
             scores.masked_fill_(mask, -torch.inf)
-            predictions[weight].extend(scores.topk(TOP_K, dim=1).indices.cpu().tolist())
+            predictions[weight].extend(scores.topk(top_k, dim=1).indices.cpu().tolist())
     return predictions
 
 
