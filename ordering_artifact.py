@@ -151,15 +151,22 @@ def main():
     parser.add_argument("--fism-diagnostics", action="store_true", help="Analyze FISM coverage and protected reranking")
     parser.add_argument("--fism-last-slot", action="store_true", help="Evaluate FISM candidates for the final slot")
     parser.add_argument("--ease-recheck", type=positive_int, help="Recheck EASE against the FISM reranker")
-    parser.add_argument("--product-text-dir", type=Path, help="Validate product text embeddings against the FISM reranker")
+    parser.add_argument("--product-text-dir", type=Path, help="Product text embeddings for the FISM reranker")
+    parser.add_argument("--product-text-holdout", type=Path, nargs=2,
+                        metavar=("PRIOR_SPLIT_1", "PRIOR_SPLIT_2"), help="Compare the fixed E5 recipe once")
+    parser.add_argument("--protected-reference", type=Path, help="Existing CSV whose top 18 recommendations are protected")
     parser.add_argument("--ease-submit", action="store_true", help="Submit the validated EASE 500 reranker")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
-    if args.product_text_dir and (not args.fism_dir or args.fism_diagnostics or args.ease_recheck or args.submit):
-        parser.error("--product-text-dir requires standard FISM validation")
+    if args.product_text_holdout and (not args.product_text_dir or not args.validation_file):
+        parser.error("--product-text-holdout requires product text validation")
+    if args.product_text_dir and (not args.fism_dir or args.fism_diagnostics or args.ease_recheck or args.ease_submit):
+        parser.error("--product-text-dir requires FISM without a competing experiment")
+    if bool(args.protected_reference) != bool(args.submit and args.product_text_dir):
+        parser.error("Product text submission requires --protected-reference")
     if args.fism_last_slot and (not args.fism_diagnostics or args.submit):
         parser.error("--fism-last-slot requires --fism-diagnostics in validation")
     if args.ease_submit and (not args.submit or not args.fism_dir):
@@ -198,7 +205,7 @@ def main():
         parser.error("--xsimgcl-weight requires submission with an XSimGCL checkpoint")
     if not 0 <= args.cf_source_exponent <= 1 or (not args.submit and args.cf_source_exponent != 0.5):
         parser.error("--cf-source-exponent requires submission and a value from 0 to 1")
-    if args.validation_file and args.baseline_metrics is None:
+    if args.validation_file and args.baseline_metrics is None and not args.product_text_holdout:
         parser.error("--baseline-metrics is required for validation")
     if args.fine_grid and args.submit:
         parser.error("--fine-grid requires validation")
@@ -342,6 +349,17 @@ def main():
                     torch.from_numpy((interactions.T @ interactions).toarray()), 500,
                 )
                 control, rerank = (0.0, 0.0), (0.10, 0.025)
+            if args.product_text_dir:
+                from product_text import E5_MODEL, load_semantic_profiles
+
+                metadata = json.loads((args.product_text_dir / "metadata.json").read_text(encoding="utf-8"))
+                if metadata["model"] != E5_MODEL or metadata["max_tokens"] != 256:
+                    raise ValueError("The validated E5-small-v2 embeddings are required")
+                variant = "title_category"
+                options["semantic_content"] = load_semantic_profiles(
+                    args.product_text_dir, interactions, device, selected=(variant,),
+                )
+                rerank = (0.10, variant, 0.05)
             ranks = predict_hybrid(
                 lightgcn, features, profiles, train, test_users, (control, rerank), 1024,
                 fism_model=fism, top_k=DIAGNOSTIC_DEPTH, **options,
@@ -356,10 +374,33 @@ def main():
             }
             if args.ease_submit:
                 fism_metrics.update(ease_lambda=500, ease_weight_in_item_cf=0.025)
+            if args.product_text_dir:
+                fism_metrics.update(product_text_encoder=metadata, product_text_variant=variant,
+                                    product_text_weight_in_content=0.05)
         else:
             predictions = predict_hybrid(
                 lightgcn, features, profiles, train, test_users, (selected,), 1024, **options,
             )[selected]
+        comparison = {}
+        if args.protected_reference:
+            with args.protected_reference.open(encoding="utf-8-sig", newline="") as file:
+                reference = [(int(row["user_id"]), [int(item) for item in row["item_id"].split()])
+                             for row in csv.DictReader(file)]
+            if [user for user, _ in reference] != list(test_users):
+                raise ValueError("The reference CSV user order does not match the submission")
+            fallback = changed_rows = changed_sets = new_items = 0
+            for index, (old, new) in enumerate(zip((items for _, items in reference), predictions, strict=True)):
+                if len(old) != TOP_K:
+                    raise ValueError("Invalid reference recommendation count")
+                if old[:18] != new[:18]:
+                    predictions[index] = new = old
+                    fallback += 1
+                changed_rows += old != new
+                added = set(new) - set(old)
+                changed_sets += bool(added)
+                new_items += len(added)
+            comparison = {"protected_prefix_fallback_users": fallback, "changed_rows": changed_rows,
+                          "changed_item_sets": changed_sets, "new_items": new_items}
         rows = []
         for user, items in zip(test_users, predictions, strict=True):
             if len(items) != TOP_K or len(set(items)) != TOP_K or set(items) & train[user]:
@@ -381,12 +422,14 @@ def main():
             **purchase_metrics,
             **xsimgcl_metrics,
             **fism_metrics,
+            **comparison,
             **({"review_lightfm_weight": args.review_lightfm_weight} if review_model is not None else {}),
         })
         print(f"Submission saved to {submission}", flush=True)
         return
-    baseline = json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
-    if baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash:
+    baseline = (json.loads(args.baseline_metrics.read_text(encoding="utf-8"))
+                if args.baseline_metrics else None)
+    if baseline is not None and (baseline["split_hash"] != split_hash or baseline["data_hash"] != data_hash):
         raise ValueError("Baseline metrics do not match the validation data")
     if args.xsimgcl_dir:
         from xsimgcl import XSimGCL
@@ -553,13 +596,31 @@ def main():
             if args.product_text_dir:
                 from product_text import evaluate_text
 
-                expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == 0.25)
+                prior_targets = None
+                expected_hits = None
+                if args.product_text_holdout:
+                    prior_targets = {}
+                    for path in args.product_text_holdout:
+                        _, old_validation = load_split(data, path, 42, 0.1)
+                        for user, items in old_validation.items():
+                            prior_targets.setdefault(user, set()).update(items)
+                    epochs = (checkpoint["epoch"], vae_metrics["best"]["epoch"], xmetrics["best"]["epoch"],
+                              lightfm["results"][-1]["epoch"], trained["best"]["epoch"])
+                    if epochs != (80, 5, 40, 40, 25):
+                        raise ValueError("Holdout checkpoints must use the fixed submission epochs")
+                else:
+                    expected_hits = next(r["validation_hits"] for r in baseline["results"]
+                                         if r["xsimgcl_weight_in_collaborative"] == 0.25)
                 metrics = evaluate_text(
-                    args.product_text_dir, interactions, users, validation, expected["validation_hits"],
+                    args.product_text_dir, interactions, users, validation, expected_hits,
                     lightgcn, features, profiles, train, item_cf=weighted_cf, mult_vae=vae,
                     ordering_scores=sources, review_model=review_model, alternate_collaborative=model,
-                    fism_model=fism,
+                    fism_model=fism, prior_targets=prior_targets,
                 )
+                if args.product_text_holdout:
+                    metrics["fixed_epochs"] = dict(zip(
+                        ("lightgcn", "mult_vae", "xsimgcl", "review_lightfm", "fism"), epochs, strict=True,
+                    ))
                 metrics.update(data_hash=data_hash, split_hash=split_hash)
                 args.output_dir.mkdir(parents=True)
                 save_json(args.output_dir / "metrics.json", metrics)

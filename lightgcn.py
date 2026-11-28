@@ -228,7 +228,7 @@ def train(args, interactions, data_hash, device):
     }
     for epoch in range(1, args.epochs + 1):
         record = epoch_record(model, optimizer, pairs, known_keys, rng, config, device, epoch)
-        if epoch == 1 or epoch % args.eval_every == 0 or epoch == args.epochs:
+        if epoch == args.epochs or (not args.fixed_epochs and (epoch == 1 or epoch % args.eval_every == 0)):
             start = time.perf_counter()
             predictions = predict(model, validation_users, train_data, args.eval_batch_size)
             result = recall_at_20(validation_users, predictions, validation)
@@ -318,6 +318,7 @@ def main():
     training.add_argument("--item-bias", action="store_true", help="Learn an additive bias per item")
     training.add_argument("--epochs", type=positive_int, default=100)
     training.add_argument("--eval-every", type=positive_int, default=5)
+    training.add_argument("--fixed-epochs", action="store_true", help="Evaluate only the final epoch")
     training.add_argument("--patience", type=positive_int, default=5,
                           help="Stop after this many evaluations without a higher Recall@20")
     submission.add_argument("--checkpoint", type=Path, required=True)

@@ -97,6 +97,7 @@ def main():
     parser.add_argument("--replace-content-checkpoint", type=Path)
     parser.add_argument("--review-features", action="store_true")
     parser.add_argument("--epochs", type=positive_int, default=80)
+    parser.add_argument("--fixed-epochs", action="store_true", help="Evaluate only the final epoch")
     args = parser.parse_args()
     if args.full_train and not args.review_features:
         parser.error("--full-train requires --review-features")
@@ -157,7 +158,7 @@ def main():
                     metrics["results"].append(result)
                     print(json.dumps(result), flush=True)
                 continue
-            if epoch % 5 and epoch != args.epochs:
+            if epoch != args.epochs and (args.fixed_epochs or epoch % 5):
                 continue
             predictions = predict(model, users, train, 1024)
             result = {

@@ -16,6 +16,7 @@ from lightgcn import recall_at_20, save_json
 
 MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 BGE_MODEL = "BAAI/bge-small-en-v1.5"
+E5_MODEL = "intfloat/e5-small-v2"
 VARIANTS = ("title_category", "title_category_description_features")
 SEPARATE_FIELDS = {"title_category_description": "description", "title_category_features": "features"}
 
@@ -34,7 +35,7 @@ def encode(metadata, output, separate_fields=False, model_name=MODEL):
     cache = output.parent / "text_model_cache"
     tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=cache)
     model = AutoModel.from_pretrained(model_name, cache_dir=cache, use_safetensors=True).cuda().eval()
-    if model_name == BGE_MODEL:
+    if model_name in (BGE_MODEL, E5_MODEL):
         selected = ("title_category", "title_category_description")
     else:
         selected = tuple(SEPARATE_FIELDS) if separate_fields else VARIANTS
@@ -68,7 +69,8 @@ def encode(metadata, output, separate_fields=False, model_name=MODEL):
         indices = [index for index, value in enumerate(rows) if value]
         for start in range(0, len(indices), 128):
             batch = indices[start:start + 128]
-            tokens = tokenizer([rows[item] for item in batch], padding=True, truncation=True,
+            prefix = "query: " if model_name == E5_MODEL else ""
+            tokens = tokenizer([prefix + rows[item] for item in batch], padding=True, truncation=True,
                                max_length=256, return_tensors="pt").to("cuda")
             hidden = model(**tokens).last_hidden_state
             if model_name == BGE_MODEL:
@@ -82,15 +84,14 @@ def encode(metadata, output, separate_fields=False, model_name=MODEL):
     np.savez(output / "embeddings.npz", **arrays)
     save_json(output / "metadata.json", {"model": model_name, "revision": model.config._commit_hash,
                                          "pooling": "cls" if model_name == BGE_MODEL else "mean",
+                                         "prefix": "query: " if model_name == E5_MODEL else "",
                                          "items": len(seen), **count, "max_tokens": 256})
 
 
-def evaluate_text(embeddings, interactions, users, validation, expected_hits,
-                  model, features, profiles, train, **options):
-    device = next(model.parameters()).device
+def load_semantic_profiles(embeddings, interactions, device, selected=None):
     variants = {}
     with np.load(embeddings / "embeddings.npz") as arrays:
-        for name in arrays.files:
+        for name in arrays.files if selected is None else selected:
             if name not in (*VARIANTS, *SEPARATE_FIELDS):
                 raise ValueError(f"Unknown product text variant: {name}")
             matrix = arrays[name]
@@ -100,6 +101,16 @@ def evaluate_text(embeddings, interactions, users, validation, expected_hits,
                 F.normalize(torch.from_numpy(interactions @ matrix).to(device)),
                 torch.from_numpy(matrix).to(device),
             )
+    return variants
+
+
+def evaluate_text(embeddings, interactions, users, validation, expected_hits,
+                  model, features, profiles, train, prior_targets=None, **options):
+    device = next(model.parameters()).device
+    if prior_targets is not None:
+        return compare_fixed_e5(embeddings, interactions, users, validation, prior_targets,
+                                model, features, profiles, train, device, **options)
+    variants = load_semantic_profiles(embeddings, interactions, device)
     standalone = {}
     for name in ("tfidf", *variants):
         ranked = []
@@ -142,11 +153,53 @@ def evaluate_text(embeddings, interactions, users, validation, expected_hits,
     }
 
 
+def compare_fixed_e5(embeddings, interactions, users, validation, prior_targets,
+                     model, features, profiles, train, device, **options):
+    encoder = json.loads((embeddings / "metadata.json").read_text(encoding="utf-8"))
+    if encoder["model"] != E5_MODEL or encoder["max_tokens"] != 256 or encoder["prefix"] != "query: ":
+        raise ValueError("The validated E5 encoder is required")
+    variant = "title_category"
+    variants = load_semantic_profiles(embeddings, interactions, device, selected=(variant,))
+    setting = (0.10, variant, 0.05)
+    ranks = predict_hybrid(
+        model, features, profiles, train, users, (0.0, 0.10, setting), 1024,
+        semantic_content=variants, top_k=DIAGNOSTIC_DEPTH, **options,
+    )
+    reranked = [
+        [rerank_protected(old, new, 18, 30) for old, new in zip(ranks[0.0], ranks[key], strict=True)]
+        for key in (0.10, setting)
+    ]
+    fixed, e5 = reranked
+    if any(before[:18] != after[:18] for before, after in zip(fixed, e5, strict=True)):
+        raise ValueError("E5 changes the protected prefix")
+
+    def score(targets):
+        gained = lost = 0
+        for user, before, after in zip(users, fixed, e5, strict=True):
+            old_hits = targets[user].intersection(before)
+            new_hits = targets[user].intersection(after)
+            gained += len(new_hits - old_hits)
+            lost += len(old_hits - new_hits)
+        return {
+            "targets": sum(len(items) for items in targets.values()),
+            "fism_control": recall_at_20(users, fixed, targets), "e5": recall_at_20(users, e5, targets),
+            "gained_hits": gained, "lost_hits": lost,
+        }
+
+    unused = {user: validation[user] - prior_targets.get(user, set()) for user in users}
+    return {
+        "encoder": encoder, "variant": variant, "weight_in_content": 0.05,
+        "protected_top": 18, "candidate_depth": 30,
+        "changed_item_sets": sum(set(before) != set(after) for before, after in zip(fixed, e5, strict=True)),
+        "all_targets": score(validation), "targets_absent_from_prior_validation": score(unused),
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--separate-fields", action="store_true")
-    parser.add_argument("--model", choices=(MODEL, BGE_MODEL), default=MODEL)
+    parser.add_argument("--model", choices=(MODEL, BGE_MODEL, E5_MODEL), default=MODEL)
     args = parser.parse_args()
     encode(args.metadata, args.output_dir, args.separate_fields, args.model)

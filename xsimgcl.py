@@ -60,6 +60,7 @@ def main():
     mode.add_argument("--validation-file", type=Path)
     mode.add_argument("--full-train", action="store_true")
     parser.add_argument("--epochs", type=positive_int, default=40)
+    parser.add_argument("--fixed-epochs", action="store_true", help="Evaluate only the final epoch")
     args = parser.parse_args()
     if args.output_dir.exists():
         parser.error("Choose a new output directory")
@@ -88,7 +89,7 @@ def main():
     args.output_dir.mkdir(parents=True)
     for epoch in range(1, args.epochs + 1):
         result = epoch_record(model, optimizer, pairs, known_keys, rng, config, device, epoch)
-        if args.validation_file and (epoch == 1 or epoch % 5 == 0 or epoch == args.epochs):
+        if args.validation_file and (epoch == args.epochs or (not args.fixed_epochs and (epoch == 1 or epoch % 5 == 0))):
             predictions = predict(model, users, train, 1024)
             result.update(recall_at_20(users, predictions, validation))
             if "best" not in metrics or result["recall_at_20"] > metrics["best"]["recall_at_20"]:

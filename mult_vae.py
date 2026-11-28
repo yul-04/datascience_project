@@ -58,6 +58,7 @@ def main():
     mode.add_argument("--full-train", action="store_true")
     parser.add_argument("--baseline-candidates", type=Path)
     parser.add_argument("--epochs", type=positive_int, default=60)
+    parser.add_argument("--fixed-epochs", action="store_true", help="Evaluate only the final epoch")
     args = parser.parse_args()
     if args.output_dir.exists():
         parser.error("Choose a new output directory")
@@ -120,7 +121,7 @@ def main():
             metrics["results"].append(result)
             print(json.dumps(result), flush=True)
             continue
-        if epoch % 5 and epoch != 1 and epoch != args.epochs:
+        if epoch != args.epochs and (args.fixed_epochs or (epoch % 5 and epoch != 1)):
             continue
         start = time.perf_counter()
         predictions = recommend(model, interactions, users, batch_size, device)
