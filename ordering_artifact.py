@@ -13,7 +13,7 @@ from scipy.sparse import csr_matrix, vstack
 from baseline import NUM_ITEMS, NUM_USERS, TOP_K, load_data, write_csv
 from content_hybrid import binary_interactions, hits_by_item_support, item_cf_matrices, item_cf_similarity, item_profiles
 from content_hybrid import predict_hybrid, user_profiles
-from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array, predict, recall_at_20, save_json
+from lightgcn import LightGCN, build_graph, fingerprint, load_split, pairs_array, positive_int, predict, recall_at_20, save_json
 from mult_vae import MultVAE
 
 
@@ -149,11 +149,17 @@ def main():
     parser.add_argument("--fism-dir", type=Path,
                         help="Validate FISM mixtures in the item-item CF slot")
     parser.add_argument("--fism-diagnostics", action="store_true", help="Analyze FISM coverage and protected reranking")
+    parser.add_argument("--ease-recheck", type=positive_int, help="Recheck EASE against the FISM reranker")
+    parser.add_argument("--ease-submit", action="store_true", help="Submit the validated EASE 500 reranker")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.ease_submit and (not args.submit or not args.fism_dir):
+        parser.error("--ease-submit requires --submit and --fism-dir")
+    if args.ease_recheck is not None and (not args.fism_dir or args.fism_diagnostics or args.submit):
+        parser.error("--ease-recheck requires FISM validation")
     if args.fism_diagnostics and not args.fism_dir:
         parser.error("--fism-diagnostics requires --fism-dir")
     if args.diffrec_diagnostics and (not args.diffrec_dir or args.diffrec_weight_grid):
@@ -322,18 +328,28 @@ def main():
             fism = FISM(pairs, device).to(device)
             fism.load_state_dict(torch.load(args.fism_dir / "final.pt", map_location="cpu", weights_only=True))
             fism.eval()
+            control, rerank = 0.0, 0.10
+            if args.ease_submit:
+                from ease import fit
+
+                options["joint_ease_weights"] = fit(
+                    torch.from_numpy((interactions.T @ interactions).toarray()), 500,
+                )
+                control, rerank = (0.0, 0.0), (0.10, 0.025)
             ranks = predict_hybrid(
-                lightgcn, features, profiles, train, test_users, (0.0, 0.10), 1024,
+                lightgcn, features, profiles, train, test_users, (control, rerank), 1024,
                 fism_model=fism, top_k=DIAGNOSTIC_DEPTH, **options,
             )
             predictions = [
                 rerank_protected(before, after, 18, 30)
-                for before, after in zip(ranks[0.0], ranks[0.10], strict=True)
+                for before, after in zip(ranks[control], ranks[rerank], strict=True)
             ]
             fism_metrics = {
                 "fism_epoch": trained["history"][-1]["epoch"], "fism_weight_in_item_cf": 0.10,
                 "protected_top": 18, "candidate_depth": 30,
             }
+            if args.ease_submit:
+                fism_metrics.update(ease_lambda=500, ease_weight_in_item_cf=0.025)
         else:
             predictions = predict_hybrid(
                 lightgcn, features, profiles, train, test_users, (selected,), 1024, **options,
@@ -528,6 +544,21 @@ def main():
                 raise ValueError("FISM checkpoint does not match the selected validation data")
             fism = FISM(pairs, device).to(device)
             fism.load_state_dict(torch.load(args.fism_dir / "best.pt", map_location="cpu", weights_only=True))
+            if args.ease_recheck is not None:
+                from ease_recheck import evaluate_ease
+
+                expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == 0.25)
+                metrics = evaluate_ease(
+                    interactions, users, validation, args.ease_recheck, expected["validation_hits"],
+                    lightgcn, features, profiles, train, item_cf=weighted_cf, mult_vae=vae,
+                    ordering_scores=sources, review_model=review_model, alternate_collaborative=model,
+                    fism_model=fism,
+                )
+                metrics.update(data_hash=data_hash, split_hash=split_hash)
+                args.output_dir.mkdir(parents=True)
+                save_json(args.output_dir / "metrics.json", metrics)
+                print(json.dumps(metrics), flush=True)
+                return
             solo = predict(fism, users, train, 1024)
             if args.fism_diagnostics:
                 from diffrec_diagnostics import DIAGNOSTIC_DEPTH, evaluate_rankings, missed_hits_by_baseline_rank

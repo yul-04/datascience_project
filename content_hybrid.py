@@ -293,7 +293,10 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             # Use the original scores for the checkpoint-only control.
             if fism_model is not None:
                 combined = collaborative_z.lerp(alternate_z, 0.25)
-                mixed_cf = cf_scores if weight == 0 else cf_scores.lerp(fism_z, weight)
+                fism_weight, ease_weight = weight if isinstance(weight, tuple) else (weight, 0.0)
+                mixed_cf = cf_scores if fism_weight == 0 else cf_scores.lerp(fism_z, fism_weight)
+                if ease_weight:
+                    mixed_cf = mixed_cf.lerp(ease_z, ease_weight)
                 scores = combined.lerp(content_z, 0.35).lerp(mixed_cf, 0.15)
                 scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
             elif alternate_collaborative is not None:
