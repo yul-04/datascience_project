@@ -117,6 +117,8 @@ def main():
     mode.add_argument("--validation-file", type=Path)
     mode.add_argument("--submit", action="store_true")
     parser.add_argument("--baseline-metrics", type=Path)
+    parser.add_argument("--recvae-dir", type=Path, help="Validate RecVAE in the existing Mult-VAE slot")
+    parser.add_argument("--recvae-weight-grid", action="store_true", help="Sweep the RecVAE blend weight")
     parser.add_argument("--fine-grid", action="store_true",
                         help="Compare radii 8–32 and blend weights 2.5–10% in validation")
     parser.add_argument("--taste-grid", action="store_true",
@@ -147,6 +149,11 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.recvae_weight_grid and not args.recvae_dir:
+        parser.error("--recvae-weight-grid requires --recvae-dir")
+    if args.recvae_dir and (not args.validation_file or not args.xsimgcl_dir or args.xsimgcl_mix
+                            or args.fism_dir or not args.review_lightfm_dir):
+        parser.error("--recvae-dir requires the fixed XSimGCL and review LightFM validation ensemble")
     if args.fism_dir and (not args.xsimgcl_dir or args.xsimgcl_mix or args.submit):
         parser.error("--fism-dir requires XSimGCL validation without --xsimgcl-mix")
     if args.xsimgcl_mix and not args.xsimgcl_dir:
@@ -324,6 +331,83 @@ def main():
         support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
         weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
         sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        if args.recvae_dir:
+            from mult_vae import recommend
+            from recvae import RecVAE
+
+            trained = json.loads((args.recvae_dir / "metrics.json").read_text(encoding="utf-8"))
+            if trained["model"] != "recvae" or trained["split_hash"] != split_hash or trained["data_hash"] != data_hash:
+                raise ValueError("RecVAE checkpoint does not match the selected validation data")
+            recvae = RecVAE().to(device)
+            recvae.load_state_dict(torch.load(args.recvae_dir / "best.pt", map_location="cpu", weights_only=True))
+            solo = recall_at_20(users, recommend(recvae, interactions, users, trained["batch_size"], device), validation)
+            if solo != {key: trained["best"][key] for key in solo}:
+                raise ValueError("The RecVAE checkpoint did not reproduce its standalone score")
+            graph_weight = 0.25
+            if args.recvae_weight_grid:
+                weights = (0.0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.075, 0.10)
+                hybrid_options = dict(item_cf=weighted_cf, ordering_scores=sources,
+                                      review_model=review_model, alternate_collaborative=model)
+                control_items = predict_hybrid(
+                    lightgcn, features, profiles, train, users, (graph_weight,), 1024,
+                    mult_vae=vae, **hybrid_options,
+                )[graph_weight]
+                control = recall_at_20(users, control_items, validation)
+                expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == graph_weight)
+                if control["validation_hits"] != expected["validation_hits"]:
+                    raise ValueError("The Mult-VAE control did not reproduce the current ensemble")
+                rankings = predict_hybrid(
+                    lightgcn, features, profiles, train, users,
+                    tuple((graph_weight, weight) for weight in weights), 1024,
+                    mult_vae=recvae, **hybrid_options,
+                )
+                results = []
+                control_hits = [validation[u].intersection(items)
+                                for u, items in zip(users, control_items, strict=True)]
+                for (_, weight), items in rankings.items():
+                    gained = lost = 0
+                    for user, before, after in zip(users, control_hits, items, strict=True):
+                        hits = validation[user].intersection(after)
+                        gained += len(hits - before)
+                        lost += len(before - hits)
+                    results.append({"recvae_weight": weight, **recall_at_20(users, items, validation),
+                                    "gained_hits": gained, "lost_hits": lost})
+                metrics = {"data_hash": data_hash, "split_hash": split_hash,
+                           "recvae_epoch": trained["best"]["epoch"], "mult_vae_ensemble": control,
+                           "recvae_standalone": solo, "results": results}
+                args.output_dir.mkdir(parents=True)
+                save_json(args.output_dir / "metrics.json", metrics)
+                print(json.dumps(metrics), flush=True)
+                return
+            rankings = {
+                name: predict_hybrid(
+                    lightgcn, features, profiles, train, users, (graph_weight,), 1024,
+                    item_cf=weighted_cf, mult_vae=vae_model, ordering_scores=sources,
+                    review_model=review_model, alternate_collaborative=model,
+                )[graph_weight]
+                for name, vae_model in (("mult_vae", vae), ("recvae", recvae))
+            }
+            control = recall_at_20(users, rankings["mult_vae"], validation)
+            expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == 0.25)
+            if control["validation_hits"] != expected["validation_hits"]:
+                raise ValueError("The Mult-VAE control did not reproduce the current ensemble")
+            gained = lost = 0
+            for user, before, after in zip(users, rankings["mult_vae"], rankings["recvae"], strict=True):
+                old_hits = validation[user].intersection(before)
+                new_hits = validation[user].intersection(after)
+                gained += len(new_hits - old_hits)
+                lost += len(old_hits - new_hits)
+            result = {
+                "data_hash": data_hash, "split_hash": split_hash, "vae_weight": 0.025,
+                "recvae_epoch": trained["best"]["epoch"], "recvae_standalone": solo,
+                "mult_vae_ensemble": control,
+                "recvae_ensemble": recall_at_20(users, rankings["recvae"], validation),
+                "gained_hits": gained, "lost_hits": lost,
+            }
+            args.output_dir.mkdir(parents=True)
+            save_json(args.output_dir / "metrics.json", result)
+            print(json.dumps(result), flush=True)
+            return
         if args.fism_dir:
             from fism import FISM
 

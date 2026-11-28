@@ -295,9 +295,10 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 scores = combined.lerp(content_z, 0.35).lerp(mixed_cf, 0.15)
                 scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
             elif alternate_collaborative is not None:
-                combined = collaborative_z if weight == 0 else alternate_z if weight == 1 else collaborative_z.lerp(alternate_z, weight)
+                graph_weight, vae_weight = weight if isinstance(weight, tuple) else (weight, 0.025)
+                combined = collaborative_z if graph_weight == 0 else alternate_z if graph_weight == 1 else collaborative_z.lerp(alternate_z, graph_weight)
                 scores = combined.lerp(content_z, 0.35).lerp(cf_scores, 0.15)
-                scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
+                scores = scores.lerp(vae_z, vae_weight).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
             elif local_cf_scores is not None:
                 source, local_weight = weight
                 mixed_cf = cf_scores.lerp(local_z[source], local_weight)
