@@ -198,7 +198,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
                    review_model=None, ordering_cf_product=False, local_cf_scores=None,
-                   alternate_collaborative=None, fism_model=None):
+                   alternate_collaborative=None, fism_model=None, higher_order_score=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -243,6 +243,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         if fism_model is not None:
             fism_scores = fism_users[indices] @ fism_items.T + fism_model.item_bias
             fism_z = standardize_unseen(fism_scores, mask, unseen_counts)
+        if higher_order_score is not None:
+            higher_order_z = standardize_unseen(higher_order_score(batch), mask, unseen_counts)
         content_z = standardize_unseen(content, mask, unseen_counts)
         if item_cf is not None:
             interactions, similarity = item_cf
@@ -296,8 +298,11 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
             elif alternate_collaborative is not None:
                 graph_weight, vae_weight = weight if isinstance(weight, tuple) else (weight, 0.025)
+                if higher_order_score is not None:
+                    graph_weight, vae_weight = 0.25, 0.025
                 combined = collaborative_z if graph_weight == 0 else alternate_z if graph_weight == 1 else collaborative_z.lerp(alternate_z, graph_weight)
-                scores = combined.lerp(content_z, 0.35).lerp(cf_scores, 0.15)
+                mixed_cf = cf_scores.lerp(higher_order_z, weight) if higher_order_score is not None and weight else cf_scores
+                scores = combined.lerp(content_z, 0.35).lerp(mixed_cf, 0.15)
                 scores = scores.lerp(vae_z, vae_weight).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
             elif local_cf_scores is not None:
                 source, local_weight = weight

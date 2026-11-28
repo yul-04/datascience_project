@@ -119,6 +119,7 @@ def main():
     parser.add_argument("--baseline-metrics", type=Path)
     parser.add_argument("--recvae-dir", type=Path, help="Validate RecVAE in the existing Mult-VAE slot")
     parser.add_argument("--recvae-weight-grid", action="store_true", help="Sweep the RecVAE blend weight")
+    parser.add_argument("--higher-order-cf", action="store_true", help="Validate signed item-pair ridge CF")
     parser.add_argument("--fine-grid", action="store_true",
                         help="Compare radii 8–32 and blend weights 2.5–10% in validation")
     parser.add_argument("--taste-grid", action="store_true",
@@ -149,6 +150,9 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.higher_order_cf and (not args.validation_file or not args.xsimgcl_dir
+                                 or args.xsimgcl_mix or args.fism_dir or args.recvae_dir):
+        parser.error("--higher-order-cf requires the fixed XSimGCL validation ensemble")
     if args.recvae_weight_grid and not args.recvae_dir:
         parser.error("--recvae-weight-grid requires --recvae-dir")
     if args.recvae_dir and (not args.validation_file or not args.xsimgcl_dir or args.xsimgcl_mix
@@ -331,6 +335,41 @@ def main():
         support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
         weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
         sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        if args.higher_order_cf:
+            from higher_order_cf import fit_models
+
+            score, standalone, settings = fit_models(interactions, users, device)
+            rankings = predict_hybrid(
+                lightgcn, features, profiles, train, users, (0.0, 0.025, 0.05, 0.10, 0.20, 0.35), 1024,
+                item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources, review_model=review_model,
+                alternate_collaborative=model, higher_order_score=score,
+            )
+            expected = next(row for row in baseline["results"] if row["xsimgcl_weight_in_collaborative"] == 0.25)
+            if recall_at_20(users, rankings[0.0], validation)["validation_hits"] != expected["validation_hits"]:
+                raise ValueError("The higher-order CF control did not reproduce the existing ensemble")
+            control_hits = [validation[user].intersection(items)
+                            for user, items in zip(users, rankings[0.0], strict=True)]
+            results = []
+            for weight, items in rankings.items():
+                gained = lost = 0
+                for user, before, after in zip(users, control_hits, items, strict=True):
+                    hits = validation[user].intersection(after)
+                    gained += len(hits - before)
+                    lost += len(before - hits)
+                results.append({
+                    "weight_in_item_cf": weight, **recall_at_20(users, items, validation),
+                    "gained_hits": gained, "lost_hits": lost,
+                })
+            metrics = {
+                "data_hash": data_hash, "split_hash": split_hash, **settings,
+                "standalone": {name: recall_at_20(users, items, validation)
+                               for name, items in standalone.items()},
+                "results": results,
+            }
+            args.output_dir.mkdir(parents=True)
+            save_json(args.output_dir / "metrics.json", metrics)
+            print(json.dumps(metrics), flush=True)
+            return
         if args.recvae_dir:
             from mult_vae import recommend
             from recvae import RecVAE
