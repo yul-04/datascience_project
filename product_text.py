@@ -1,0 +1,143 @@
+"""Encode product metadata and validate semantic content scores."""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from baseline import NUM_ITEMS, TOP_K
+from content_hybrid import predict_hybrid
+from diffrec_diagnostics import DIAGNOSTIC_DEPTH, rerank_protected
+from lightgcn import recall_at_20, save_json
+
+
+MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+VARIANTS = ("title_category", "title_category_description_features")
+SEPARATE_FIELDS = {"title_category_description": "description", "title_category_features": "features"}
+
+
+def field(value):
+    if isinstance(value, str):
+        return " ".join(value.split())
+    return " ".join(field(part) for part in (value or ())).strip()
+
+
+@torch.inference_mode()
+def encode(metadata, output, separate_fields=False):
+    from transformers import AutoModel, AutoTokenizer
+
+    output.mkdir(parents=True, exist_ok=False)
+    cache = output.parent / "text_model_cache"
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, cache_dir=cache)
+    model = AutoModel.from_pretrained(MODEL, cache_dir=cache, use_safetensors=True).cuda().eval()
+    selected = tuple(SEPARATE_FIELDS) if separate_fields else VARIANTS
+    texts = {name: [""] * NUM_ITEMS for name in selected}
+    seen = set()
+    count = {"description": 0, "features": 0, "either": 0}
+    with metadata.open(encoding="utf-8") as source:
+        for line in source:
+            item = json.loads(line)
+            item_id = item["item_id"]
+            if not 0 <= item_id < NUM_ITEMS or item_id in seen:
+                raise ValueError(f"Invalid or duplicate metadata item_id: {item_id}")
+            seen.add(item_id)
+            base = " ".join(filter(None, (field(item.get("title")), field(item.get("categories")))))
+            description = field(item.get("description"))
+            features = field(item.get("features"))
+            count["description"] += bool(description)
+            count["features"] += bool(features)
+            count["either"] += bool(description or features)
+            values = {
+                VARIANTS[0]: base,
+                VARIANTS[1]: " ".join(filter(None, (base, features, description))),
+                "title_category_description": " ".join(filter(None, (base, description))),
+                "title_category_features": " ".join(filter(None, (base, features))),
+            }
+            for name in selected:
+                texts[name][item_id] = values[name]
+    arrays = {}
+    for name, rows in texts.items():
+        vectors = np.zeros((NUM_ITEMS, model.config.hidden_size), dtype=np.float32)
+        indices = [index for index, value in enumerate(rows) if value]
+        for start in range(0, len(indices), 128):
+            batch = indices[start:start + 128]
+            tokens = tokenizer([rows[item] for item in batch], padding=True, truncation=True,
+                               max_length=256, return_tensors="pt").to("cuda")
+            hidden = model(**tokens).last_hidden_state
+            mask = tokens.attention_mask.unsqueeze(-1)
+            pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1)
+            vectors[batch] = F.normalize(pooled).cpu().numpy()
+        arrays[name] = vectors
+        print(f"Encoded {name}: {len(indices)} items", flush=True)
+    np.savez(output / "embeddings.npz", **arrays)
+    save_json(output / "metadata.json", {"model": MODEL, "revision": model.config._commit_hash,
+                                         "items": len(seen), **count, "max_tokens": 256})
+
+
+def evaluate_text(embeddings, interactions, users, validation, expected_hits,
+                  model, features, profiles, train, **options):
+    device = next(model.parameters()).device
+    variants = {}
+    with np.load(embeddings / "embeddings.npz") as arrays:
+        for name in arrays.files:
+            if name not in (*VARIANTS, *SEPARATE_FIELDS):
+                raise ValueError(f"Unknown product text variant: {name}")
+            matrix = arrays[name]
+            if matrix.shape[0] != NUM_ITEMS or not np.isfinite(matrix).all():
+                raise ValueError(f"Invalid embeddings for {name}")
+            variants[name] = (
+                F.normalize(torch.from_numpy(interactions @ matrix).to(device)),
+                torch.from_numpy(matrix).to(device),
+            )
+    standalone = {}
+    for name in ("tfidf", *variants):
+        ranked = []
+        for start in range(0, len(users), 1024):
+            batch = users[start:start + 1024]
+            if name == "tfidf":
+                scores = torch.from_numpy((profiles[batch] @ features.T).toarray()).to(device)
+            else:
+                user_vectors, item_vectors = variants[name]
+                scores = user_vectors[batch] @ item_vectors.T
+            seen = interactions[batch].tocoo()
+            scores[seen.row, seen.col] = -torch.inf
+            ranked.extend(scores.topk(TOP_K, dim=1).indices.cpu().tolist())
+        standalone[name] = recall_at_20(users, ranked, validation)
+
+    settings = (0.0, 0.10, *((0.10, variant, weight)
+                            for variant in variants for weight in (0.05, 0.15, 0.30)))
+    rankings = predict_hybrid(model, features, profiles, train, users, settings, 1024,
+                              semantic_content=variants, top_k=DIAGNOSTIC_DEPTH, **options)
+    first = rankings[0.0]
+    original = recall_at_20(users, [items[:TOP_K] for items in first], validation)
+    if original["validation_hits"] != expected_hits:
+        raise ValueError("Product text experiment did not reproduce the original ensemble")
+    control = [rerank_protected(old, new, 18, 30) for old, new in zip(first, rankings[0.10], strict=True)]
+    control_hits = [validation[user].intersection(row) for user, row in zip(users, control, strict=True)]
+    results = []
+    for setting in settings[2:]:
+        _, name, weight = setting
+        ranked = [rerank_protected(old, new, 18, 30) for old, new in zip(first, rankings[setting], strict=True)]
+        hits = [validation[user].intersection(row) for user, row in zip(users, ranked, strict=True)]
+        results.append({
+            "variant": name, "weight_in_content": weight, **recall_at_20(users, ranked, validation),
+            "gained_hits": sum(len(new - old) for old, new in zip(control_hits, hits, strict=True)),
+            "lost_hits": sum(len(old - new) for old, new in zip(control_hits, hits, strict=True)),
+        })
+    return {
+        "encoder": json.loads((embeddings / "metadata.json").read_text(encoding="utf-8")),
+        "standalone": standalone, "fism_control": recall_at_20(users, control, validation),
+        "protected_top": 18, "candidate_depth": 30, "results": results,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--metadata", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--separate-fields", action="store_true")
+    args = parser.parse_args()
+    encode(args.metadata, args.output_dir, args.separate_fields)

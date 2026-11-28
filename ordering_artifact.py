@@ -151,12 +151,15 @@ def main():
     parser.add_argument("--fism-diagnostics", action="store_true", help="Analyze FISM coverage and protected reranking")
     parser.add_argument("--fism-last-slot", action="store_true", help="Evaluate FISM candidates for the final slot")
     parser.add_argument("--ease-recheck", type=positive_int, help="Recheck EASE against the FISM reranker")
+    parser.add_argument("--product-text-dir", type=Path, help="Validate product text embeddings against the FISM reranker")
     parser.add_argument("--ease-submit", action="store_true", help="Submit the validated EASE 500 reranker")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.product_text_dir and (not args.fism_dir or args.fism_diagnostics or args.ease_recheck or args.submit):
+        parser.error("--product-text-dir requires standard FISM validation")
     if args.fism_last_slot and (not args.fism_diagnostics or args.submit):
         parser.error("--fism-last-slot requires --fism-diagnostics in validation")
     if args.ease_submit and (not args.submit or not args.fism_dir):
@@ -547,6 +550,21 @@ def main():
                 raise ValueError("FISM checkpoint does not match the selected validation data")
             fism = FISM(pairs, device).to(device)
             fism.load_state_dict(torch.load(args.fism_dir / "best.pt", map_location="cpu", weights_only=True))
+            if args.product_text_dir:
+                from product_text import evaluate_text
+
+                expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == 0.25)
+                metrics = evaluate_text(
+                    args.product_text_dir, interactions, users, validation, expected["validation_hits"],
+                    lightgcn, features, profiles, train, item_cf=weighted_cf, mult_vae=vae,
+                    ordering_scores=sources, review_model=review_model, alternate_collaborative=model,
+                    fism_model=fism,
+                )
+                metrics.update(data_hash=data_hash, split_hash=split_hash)
+                args.output_dir.mkdir(parents=True)
+                save_json(args.output_dir / "metrics.json", metrics)
+                print(json.dumps(metrics), flush=True)
+                return
             if args.ease_recheck is not None:
                 from ease_recheck import evaluate_ease
 

@@ -199,7 +199,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
                    review_model=None, ordering_cf_product=False, local_cf_scores=None,
                    alternate_collaborative=None, fism_model=None, higher_order_score=None,
-                   baseline_score_observer=None):
+                   baseline_score_observer=None, semantic_content=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -247,6 +247,11 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         if higher_order_score is not None:
             higher_order_z = standardize_unseen(higher_order_score(batch), mask, unseen_counts)
         content_z = standardize_unseen(content, mask, unseen_counts)
+        if semantic_content is not None:
+            semantic_z = {
+                name: standardize_unseen(user_vectors[indices] @ item_vectors.T, mask, unseen_counts)
+                for name, (user_vectors, item_vectors) in semantic_content.items()
+            }
         if item_cf is not None:
             interactions, similarity = item_cf
             if isinstance(similarity, torch.Tensor):
@@ -294,11 +299,18 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             # Use the original scores for the checkpoint-only control.
             if fism_model is not None:
                 combined = collaborative_z.lerp(alternate_z, 0.25)
-                fism_weight, ease_weight = weight if isinstance(weight, tuple) else (weight, 0.0)
+                fism_weight, ease_weight = weight, 0.0
+                mixed_content = content_z
+                if isinstance(weight, tuple):
+                    if semantic_content is None:
+                        fism_weight, ease_weight = weight
+                    else:
+                        fism_weight, variant, text_weight = weight
+                        mixed_content = content_z.lerp(semantic_z[variant], text_weight)
                 mixed_cf = cf_scores if fism_weight == 0 else cf_scores.lerp(fism_z, fism_weight)
                 if ease_weight:
                     mixed_cf = mixed_cf.lerp(ease_z, ease_weight)
-                scores = combined.lerp(content_z, 0.35).lerp(mixed_cf, 0.15)
+                scores = combined.lerp(mixed_content, 0.35).lerp(mixed_cf, 0.15)
                 scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
             elif alternate_collaborative is not None:
                 graph_weight, vae_weight = weight if isinstance(weight, tuple) else (weight, 0.025)
