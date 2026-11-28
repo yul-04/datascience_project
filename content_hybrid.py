@@ -198,7 +198,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
                    review_model=None, ordering_cf_product=False, local_cf_scores=None,
-                   alternate_collaborative=None, fism_model=None, higher_order_score=None):
+                   alternate_collaborative=None, fism_model=None, higher_order_score=None,
+                   baseline_score_observer=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -339,6 +340,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
             scores.masked_fill_(mask, -torch.inf)
             candidates = scores.topk(top_k, dim=1).indices
+            if baseline_score_observer is not None and weight == 0:
+                baseline_score_observer(batch, scores, candidates)
             if candidate_features is not None:
                 candidate_features(batch, candidates.cpu().numpy(), [
                     values.gather(1, candidates).cpu().numpy()

@@ -149,6 +149,7 @@ def main():
     parser.add_argument("--fism-dir", type=Path,
                         help="Validate FISM mixtures in the item-item CF slot")
     parser.add_argument("--fism-diagnostics", action="store_true", help="Analyze FISM coverage and protected reranking")
+    parser.add_argument("--fism-last-slot", action="store_true", help="Evaluate FISM candidates for the final slot")
     parser.add_argument("--ease-recheck", type=positive_int, help="Recheck EASE against the FISM reranker")
     parser.add_argument("--ease-submit", action="store_true", help="Submit the validated EASE 500 reranker")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
@@ -156,6 +157,8 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.fism_last_slot and (not args.fism_diagnostics or args.submit):
+        parser.error("--fism-last-slot requires --fism-diagnostics in validation")
     if args.ease_submit and (not args.submit or not args.fism_dir):
         parser.error("--ease-submit requires --submit and --fism-dir")
     if args.ease_recheck is not None and (not args.fism_dir or args.fism_diagnostics or args.submit):
@@ -561,12 +564,20 @@ def main():
                 return
             solo = predict(fism, users, train, 1024)
             if args.fism_diagnostics:
-                from diffrec_diagnostics import DIAGNOSTIC_DEPTH, evaluate_rankings, missed_hits_by_baseline_rank
+                from diffrec_diagnostics import (
+                    DIAGNOSTIC_DEPTH, candidate_union_coverage, evaluate_rankings, missed_hits_by_baseline_rank,
+                )
 
+                observer = None
+                if args.fism_last_slot:
+                    from fism_last_slot import CandidateScores
+
+                    observer = CandidateScores(users, solo)
                 ranks = predict_hybrid(
                     lightgcn, features, profiles, train, users, (0.0, 0.10), 1024,
                     item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources, review_model=review_model,
                     alternate_collaborative=model, fism_model=fism, top_k=DIAGNOSTIC_DEPTH,
+                    baseline_score_observer=observer.observe if observer is not None else None,
                 )
                 metrics = evaluate_rankings(users, validation, ranks[0.0], ranks[0.10])
                 expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == 0.25)
@@ -578,10 +589,13 @@ def main():
                     data_hash=data_hash, split_hash=split_hash, fism_epoch=trained["best"]["epoch"],
                     fism_weight_in_item_cf=0.10, diagnostic_depth=DIAGNOSTIC_DEPTH,
                     standalone=standalone,
+                    candidate_union=candidate_union_coverage(users, validation, ranks[0.0], solo),
                     standalone_missed_hits_by_baseline_rank=missed_hits_by_baseline_rank(
                         users, validation, ranks[0.0], solo,
                     ),
                 )
+                if observer is not None:
+                    metrics["last_slot"] = observer.evaluate(users, validation, ranks[0.0], ranks[0.10])
                 args.output_dir.mkdir(parents=True)
                 save_json(args.output_dir / "metrics.json", metrics)
                 print(json.dumps(metrics), flush=True)
