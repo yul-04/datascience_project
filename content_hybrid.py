@@ -198,7 +198,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    joint_ease_weights=None, top_k=TOP_K, candidate_features=None,
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
                    review_model=None, ordering_cf_product=False, local_cf_scores=None,
-                   alternate_collaborative=None):
+                   alternate_collaborative=None, fism_model=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -213,6 +213,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         review_user_factors, review_item_factors = review_model()
     if alternate_collaborative is not None:
         alternate_users, alternate_items = alternate_collaborative()
+    if fism_model is not None:
+        fism_users, fism_items = fism_model()
     for start in range(0, len(users), batch_size):
         batch = users[start:start + batch_size]
         indices = torch.tensor(batch, device=device)
@@ -238,6 +240,9 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         if alternate_collaborative is not None:
             alternate_scores = alternate_users[indices] @ alternate_items.T
             alternate_z = standardize_unseen(alternate_scores, mask, unseen_counts)
+        if fism_model is not None:
+            fism_scores = fism_users[indices] @ fism_items.T + fism_model.item_bias
+            fism_z = standardize_unseen(fism_scores, mask, unseen_counts)
         content_z = standardize_unseen(content, mask, unseen_counts)
         if item_cf is not None:
             interactions, similarity = item_cf
@@ -284,7 +289,12 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             }
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
-            if alternate_collaborative is not None:
+            if fism_model is not None:
+                combined = collaborative_z.lerp(alternate_z, 0.25)
+                mixed_cf = cf_scores if weight == 0 else cf_scores.lerp(fism_z, weight)
+                scores = combined.lerp(content_z, 0.35).lerp(mixed_cf, 0.15)
+                scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)
+            elif alternate_collaborative is not None:
                 combined = collaborative_z if weight == 0 else alternate_z if weight == 1 else collaborative_z.lerp(alternate_z, weight)
                 scores = combined.lerp(content_z, 0.35).lerp(cf_scores, 0.15)
                 scores = scores.lerp(vae_z, 0.025).lerp(ordering_z["original_16"], 0.05).lerp(review_z, 0.10)

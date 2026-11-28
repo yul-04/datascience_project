@@ -140,11 +140,15 @@ def main():
                         help="Compare mixtures of LightGCN and XSimGCL inside the collaborative slot")
     parser.add_argument("--xsimgcl-weight", type=float,
                         help="XSimGCL fraction of the collaborative score for submission")
+    parser.add_argument("--fism-dir", type=Path,
+                        help="Validate FISM mixtures in the item-item CF slot")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.fism_dir and (not args.xsimgcl_dir or args.xsimgcl_mix or args.submit):
+        parser.error("--fism-dir requires XSimGCL validation without --xsimgcl-mix")
     if args.xsimgcl_mix and not args.xsimgcl_dir:
         parser.error("--xsimgcl-mix requires --xsimgcl-dir")
     if args.xsimgcl_weight is not None and (
@@ -320,6 +324,50 @@ def main():
         support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
         weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
         sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        if args.fism_dir:
+            from fism import FISM
+
+            trained = json.loads((args.fism_dir / "metrics.json").read_text(encoding="utf-8"))
+            if trained["model"] != "fism_bpr" or trained["split_hash"] != split_hash or trained["data_hash"] != data_hash:
+                raise ValueError("FISM checkpoint does not match the selected validation data")
+            fism = FISM(pairs, device).to(device)
+            fism.load_state_dict(torch.load(args.fism_dir / "best.pt", map_location="cpu", weights_only=True))
+            solo = predict(fism, users, train, 1024)
+            predictions = predict_hybrid(
+                lightgcn, features, profiles, train, users, (0.0, 0.10, 0.25, 0.50), 1024,
+                item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources, review_model=review_model,
+                alternate_collaborative=model, fism_model=fism,
+            )
+            control = predictions[0.0]
+            expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == 0.25)
+            solo_metrics = recall_at_20(users, solo, validation)
+            if (recall_at_20(users, control, validation)["recall_at_20"] != expected["recall_at_20"]
+                    or solo_metrics["recall_at_20"] != trained["best"]["recall_at_20"]):
+                raise ValueError("The FISM or ensemble control did not reproduce its recorded score")
+            results = []
+            for weight, items in predictions.items():
+                gained = lost = 0
+                for user, before, after in zip(users, control, items, strict=True):
+                    old_hits = validation[user].intersection(before)
+                    new_hits = validation[user].intersection(after)
+                    gained += len(new_hits - old_hits)
+                    lost += len(old_hits - new_hits)
+                results.append({
+                    "fism_weight_in_item_cf": weight, **recall_at_20(users, items, validation),
+                    "gained_hits": gained, "lost_hits": lost,
+                    "item_support_groups": hits_by_item_support(users, items, validation, support),
+                })
+            solo_metrics["new_hits_vs_ensemble"] = sum(
+                len(validation[user].intersection(items) - set(before))
+                for user, before, items in zip(users, control, solo, strict=True)
+            )
+            args.output_dir.mkdir(parents=True)
+            save_json(args.output_dir / "metrics.json", {
+                "data_hash": data_hash, "split_hash": split_hash, "fism_epoch": trained["best"]["epoch"],
+                "standalone": solo_metrics, "results": results,
+            })
+            print(json.dumps({"standalone": solo_metrics, "results": results}), flush=True)
+            return
         expected = next(r for r in baseline["results"] if r["source_exponent"] == 0.40)
         if args.xsimgcl_mix:
             predictions = predict_hybrid(
