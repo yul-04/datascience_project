@@ -15,6 +15,7 @@ from lightgcn import recall_at_20, save_json
 
 
 MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+BGE_MODEL = "BAAI/bge-small-en-v1.5"
 VARIANTS = ("title_category", "title_category_description_features")
 SEPARATE_FIELDS = {"title_category_description": "description", "title_category_features": "features"}
 
@@ -26,14 +27,17 @@ def field(value):
 
 
 @torch.inference_mode()
-def encode(metadata, output, separate_fields=False):
+def encode(metadata, output, separate_fields=False, model_name=MODEL):
     from transformers import AutoModel, AutoTokenizer
 
     output.mkdir(parents=True, exist_ok=False)
     cache = output.parent / "text_model_cache"
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, cache_dir=cache)
-    model = AutoModel.from_pretrained(MODEL, cache_dir=cache, use_safetensors=True).cuda().eval()
-    selected = tuple(SEPARATE_FIELDS) if separate_fields else VARIANTS
+    tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=cache)
+    model = AutoModel.from_pretrained(model_name, cache_dir=cache, use_safetensors=True).cuda().eval()
+    if model_name == BGE_MODEL:
+        selected = ("title_category", "title_category_description")
+    else:
+        selected = tuple(SEPARATE_FIELDS) if separate_fields else VARIANTS
     texts = {name: [""] * NUM_ITEMS for name in selected}
     seen = set()
     count = {"description": 0, "features": 0, "either": 0}
@@ -67,13 +71,17 @@ def encode(metadata, output, separate_fields=False):
             tokens = tokenizer([rows[item] for item in batch], padding=True, truncation=True,
                                max_length=256, return_tensors="pt").to("cuda")
             hidden = model(**tokens).last_hidden_state
-            mask = tokens.attention_mask.unsqueeze(-1)
-            pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1)
+            if model_name == BGE_MODEL:
+                pooled = hidden[:, 0]
+            else:
+                mask = tokens.attention_mask.unsqueeze(-1)
+                pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1)
             vectors[batch] = F.normalize(pooled).cpu().numpy()
         arrays[name] = vectors
         print(f"Encoded {name}: {len(indices)} items", flush=True)
     np.savez(output / "embeddings.npz", **arrays)
-    save_json(output / "metadata.json", {"model": MODEL, "revision": model.config._commit_hash,
+    save_json(output / "metadata.json", {"model": model_name, "revision": model.config._commit_hash,
+                                         "pooling": "cls" if model_name == BGE_MODEL else "mean",
                                          "items": len(seen), **count, "max_tokens": 256})
 
 
@@ -139,5 +147,6 @@ if __name__ == "__main__":
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--separate-fields", action="store_true")
+    parser.add_argument("--model", choices=(MODEL, BGE_MODEL), default=MODEL)
     args = parser.parse_args()
-    encode(args.metadata, args.output_dir, args.separate_fields)
+    encode(args.metadata, args.output_dir, args.separate_fields, args.model)
