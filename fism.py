@@ -50,8 +50,11 @@ class FISM(nn.Module):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("data-dir", "validation-file", "output-dir"):
+    for option in ("data-dir", "output-dir"):
         parser.add_argument(f"--{option}", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validation-file", type=Path)
+    mode.add_argument("--full-train", action="store_true")
     parser.add_argument("--epochs", type=positive_int, default=40)
     args = parser.parse_args()
     if args.output_dir.exists():
@@ -61,7 +64,7 @@ def main():
     rng = np.random.default_rng(42)
     device = torch.device("cuda")
     data, _, _ = load_data(args.data_dir)
-    train, validation = load_split(data, args.validation_file, 42, 0.1)
+    train, validation = (data, {}) if args.full_train else load_split(data, args.validation_file, 42, 0.1)
     pairs = pairs_array(train)
     known = pairs[:, 0] * NUM_ITEMS + pairs[:, 1]
     users = sorted(user for user, items in validation.items() if items)
@@ -72,13 +75,15 @@ def main():
     config = {"batch_size": 4096, "regularization": 0.0001}
     metrics = {
         "model": "fism_bpr", "data_hash": fingerprint(pairs_array(data)),
-        "split_hash": fingerprint(pairs_array(validation)), "embedding_dim": 64,
+        "split_hash": None if args.full_train else fingerprint(pairs_array(validation)), "embedding_dim": 64,
         "history_exponent": 0.5, "epochs_requested": args.epochs, "history": [],
     }
     args.output_dir.mkdir(parents=True)
     for epoch in range(1, args.epochs + 1):
         result = epoch_record(model, optimizer, pairs, known, rng, config, device, epoch)
-        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
+        if args.full_train:
+            print(json.dumps(result), flush=True)
+        elif epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
             prediction = predict(model, users, train, 1024)
             result.update(recall_at_20(users, prediction, validation))
             if "best" not in metrics or result["recall_at_20"] > metrics["best"]["recall_at_20"]:
@@ -90,6 +95,8 @@ def main():
         metrics["history"].append(result)
         metrics["peak_allocated_gib"] = torch.cuda.max_memory_allocated() / 2**30
         save_json(args.output_dir / "metrics.json", metrics)
+    if args.full_train:
+        torch.save(model.state_dict(), args.output_dir / "final.pt")
 
 
 if __name__ == "__main__":

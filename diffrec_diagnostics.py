@@ -9,6 +9,28 @@ from lightgcn import recall_at_20
 DIAGNOSTIC_DEPTH = 100
 
 
+def rerank_protected(before, after, protected, depth):
+    pool = before[protected:depth]
+    allowed = set(pool)
+    ordered = [item for item in after if item in allowed]
+    ranked = set(ordered)
+    ordered.extend(item for item in pool if item not in ranked)
+    return before[:protected] + ordered[:TOP_K - protected]
+
+
+def missed_hits_by_baseline_rank(users, validation, control, standalone):
+    """Bucket standalone Top-20 hits missed by the baseline Top-20."""
+    counts = dict.fromkeys(("21-30", "31-50", "51-100", "101+"), 0)
+    for user, before, after in zip(users, control, standalone, strict=True):
+        missed = (validation[user].intersection(after[:TOP_K])).difference(before[:TOP_K])
+        ranks = {item: rank for rank, item in enumerate(before, 1)}
+        for item in missed:
+            rank = ranks.get(item, DIAGNOSTIC_DEPTH + 1)
+            bucket = "21-30" if rank <= 30 else "31-50" if rank <= 50 else "51-100" if rank <= 100 else "101+"
+            counts[bucket] += 1
+    return counts
+
+
 def evaluate_rankings(users, validation, control, replacement):
     baseline = [items[:TOP_K] for items in control]
     new = [items[:TOP_K] for items in replacement]
@@ -31,12 +53,7 @@ def evaluate_rankings(users, validation, control, replacement):
                 counts[bucket] += 1
 
         for protected, depth in settings:
-            pool = before[protected:depth]
-            allowed = set(pool)
-            ordered = [item for item in after if item in allowed]
-            ranked = set(ordered)
-            ordered.extend(item for item in pool if item not in ranked)
-            reranked[protected, depth].append(before[:protected] + ordered[:TOP_K - protected])
+            reranked[protected, depth].append(rerank_protected(before, after, protected, depth))
 
     def measure(items):
         changes = Counter(gained_hits=0, lost_hits=0)

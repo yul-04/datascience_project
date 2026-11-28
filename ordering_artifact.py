@@ -148,11 +148,14 @@ def main():
                         help="XSimGCL fraction of the collaborative score for submission")
     parser.add_argument("--fism-dir", type=Path,
                         help="Validate FISM mixtures in the item-item CF slot")
+    parser.add_argument("--fism-diagnostics", action="store_true", help="Analyze FISM coverage and protected reranking")
     parser.add_argument("--cf-source-exponent", type=float, default=0.5,
                         help="Source-item normalization exponent for full-data submission")
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.fism_diagnostics and not args.fism_dir:
+        parser.error("--fism-diagnostics requires --fism-dir")
     if args.diffrec_diagnostics and (not args.diffrec_dir or args.diffrec_weight_grid):
         parser.error("--diffrec-diagnostics requires --diffrec-dir without the weight grid")
     if args.higher_order_cf and (not args.validation_file or not args.xsimgcl_dir
@@ -168,8 +171,13 @@ def main():
         or (args.recvae_dir and args.diffrec_dir)
     ):
         parser.error("Choose one replacement model for the fixed XSimGCL and review LightFM validation ensemble")
-    if args.fism_dir and (not args.xsimgcl_dir or args.xsimgcl_mix or args.submit):
-        parser.error("--fism-dir requires XSimGCL validation without --xsimgcl-mix")
+    if args.fism_dir and (not args.xsimgcl_dir or args.xsimgcl_mix):
+        parser.error("--fism-dir requires XSimGCL without --xsimgcl-mix")
+    if args.fism_dir and args.submit and (
+        args.fism_diagnostics or args.xsimgcl_weight != 0.25
+        or args.verified_purchase_boost != 0.5 or args.cf_source_exponent != 0.40
+    ):
+        parser.error("FISM submission requires the fixed XSimGCL and weighted CF configuration")
     if args.xsimgcl_mix and not args.xsimgcl_dir:
         parser.error("--xsimgcl-mix requires --xsimgcl-dir")
     if args.xsimgcl_weight is not None and (
@@ -297,13 +305,39 @@ def main():
                 "verified_purchase_count": distribution["verified_purchase_count"],
                 "training_pairs": distribution["training_pairs"],
             }
-        predictions = predict_hybrid(
-            lightgcn, features, profiles, train, test_users, (selected,), 1024,
+        options = dict(
             item_cf=item_cf_matrices(pairs, cf_weights, source_exponent=args.cf_source_exponent), mult_vae=vae,
             ordering_scores={source: neighbor_scores(order, interactions, 16)},
             review_model=review_model,
             alternate_collaborative=xsimgcl_model,
-        )[selected]
+        )
+        fism_metrics = {}
+        if args.fism_dir:
+            from diffrec_diagnostics import DIAGNOSTIC_DEPTH, rerank_protected
+            from fism import FISM
+
+            trained = json.loads((args.fism_dir / "metrics.json").read_text(encoding="utf-8"))
+            if trained["model"] != "fism_bpr" or trained["split_hash"] is not None or trained["data_hash"] != data_hash:
+                raise ValueError("A matching full-data FISM checkpoint is required")
+            fism = FISM(pairs, device).to(device)
+            fism.load_state_dict(torch.load(args.fism_dir / "final.pt", map_location="cpu", weights_only=True))
+            fism.eval()
+            ranks = predict_hybrid(
+                lightgcn, features, profiles, train, test_users, (0.0, 0.10), 1024,
+                fism_model=fism, top_k=DIAGNOSTIC_DEPTH, **options,
+            )
+            predictions = [
+                rerank_protected(before, after, 18, 30)
+                for before, after in zip(ranks[0.0], ranks[0.10], strict=True)
+            ]
+            fism_metrics = {
+                "fism_epoch": trained["history"][-1]["epoch"], "fism_weight_in_item_cf": 0.10,
+                "protected_top": 18, "candidate_depth": 30,
+            }
+        else:
+            predictions = predict_hybrid(
+                lightgcn, features, profiles, train, test_users, (selected,), 1024, **options,
+            )[selected]
         rows = []
         for user, items in zip(test_users, predictions, strict=True):
             if len(items) != TOP_K or len(set(items)) != TOP_K or set(items) & train[user]:
@@ -324,6 +358,7 @@ def main():
             **review_metrics,
             **purchase_metrics,
             **xsimgcl_metrics,
+            **fism_metrics,
             **({"review_lightfm_weight": args.review_lightfm_weight} if review_model is not None else {}),
         })
         print(f"Submission saved to {submission}", flush=True)
@@ -494,6 +529,32 @@ def main():
             fism = FISM(pairs, device).to(device)
             fism.load_state_dict(torch.load(args.fism_dir / "best.pt", map_location="cpu", weights_only=True))
             solo = predict(fism, users, train, 1024)
+            if args.fism_diagnostics:
+                from diffrec_diagnostics import DIAGNOSTIC_DEPTH, evaluate_rankings, missed_hits_by_baseline_rank
+
+                ranks = predict_hybrid(
+                    lightgcn, features, profiles, train, users, (0.0, 0.10), 1024,
+                    item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources, review_model=review_model,
+                    alternate_collaborative=model, fism_model=fism, top_k=DIAGNOSTIC_DEPTH,
+                )
+                metrics = evaluate_rankings(users, validation, ranks[0.0], ranks[0.10])
+                expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == 0.25)
+                standalone = recall_at_20(users, solo, validation)
+                if (metrics["baseline"]["validation_hits"] != expected["validation_hits"]
+                        or standalone["validation_hits"] != trained["best"]["validation_hits"]):
+                    raise ValueError("The FISM diagnostic controls did not reproduce their recorded scores")
+                metrics.update(
+                    data_hash=data_hash, split_hash=split_hash, fism_epoch=trained["best"]["epoch"],
+                    fism_weight_in_item_cf=0.10, diagnostic_depth=DIAGNOSTIC_DEPTH,
+                    standalone=standalone,
+                    standalone_missed_hits_by_baseline_rank=missed_hits_by_baseline_rank(
+                        users, validation, ranks[0.0], solo,
+                    ),
+                )
+                args.output_dir.mkdir(parents=True)
+                save_json(args.output_dir / "metrics.json", metrics)
+                print(json.dumps(metrics), flush=True)
+                return
             predictions = predict_hybrid(
                 lightgcn, features, profiles, train, users, (0.0, 0.10, 0.25, 0.50), 1024,
                 item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources, review_model=review_model,
