@@ -149,6 +149,9 @@ def main():
     parser.add_argument("--fism-dir", type=Path,
                         help="Validate FISM mixtures in the item-item CF slot")
     parser.add_argument("--fism-diagnostics", action="store_true", help="Analyze FISM coverage and protected reranking")
+    parser.add_argument("--transformer-candidates", type=Path, help="Measure additional masked Transformer candidates")
+    parser.add_argument("--independent-candidate-pools", action="store_true", help="Compare fixed-budget retrieval pools")
+    parser.add_argument("--transformer-blend-dir", type=Path, help="Validate time-ordered Transformer with the E5 submission recipe")
     parser.add_argument("--fism-last-slot", action="store_true", help="Evaluate FISM candidates for the final slot")
     parser.add_argument("--ease-recheck", type=positive_int, help="Recheck EASE against the FISM reranker")
     parser.add_argument("--product-text-dir", type=Path, help="Product text embeddings for the FISM reranker")
@@ -161,6 +164,15 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.independent_candidate_pools and (
+        not args.validation_file or not args.xsimgcl_dir or args.xsimgcl_mix or args.fism_dir
+        or args.higher_order_cf or args.recvae_dir or args.diffrec_dir
+    ):
+        parser.error("--independent-candidate-pools requires the fixed XSimGCL validation setup")
+    if args.transformer_blend_dir and (not args.product_text_dir or not args.validation_file or args.product_text_holdout):
+        parser.error("--transformer-blend-dir requires standard E5 validation")
+    if args.transformer_candidates and (not args.fism_diagnostics or args.submit):
+        parser.error("--transformer-candidates requires --fism-diagnostics in validation")
     if args.product_text_holdout and (not args.product_text_dir or not args.validation_file):
         parser.error("--product-text-holdout requires product text validation")
     if args.product_text_dir and (not args.fism_dir or args.fism_diagnostics or args.ease_recheck or args.ease_submit):
@@ -445,6 +457,19 @@ def main():
         support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
         weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
         sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        if args.independent_candidate_pools:
+            from candidate_pool import evaluate_pools
+
+            expected = next(row for row in baseline["results"] if row["xsimgcl_weight_in_collaborative"] == 0.25)
+            metrics = evaluate_pools(
+                interactions, users, validation, expected["validation_hits"], args.output_dir,
+                lightgcn, features, profiles, train, item_cf=weighted_cf, mult_vae=vae,
+                ordering_scores=sources, review_model=review_model, alternate_collaborative=model,
+            )
+            metrics.update(data_hash=data_hash, split_hash=split_hash)
+            save_json(args.output_dir / "metrics.json", metrics)
+            print(json.dumps(metrics), flush=True)
+            return
         if args.higher_order_cf:
             from higher_order_cf import fit_models
 
@@ -596,6 +621,27 @@ def main():
             if args.product_text_dir:
                 from product_text import evaluate_text
 
+                if args.transformer_blend_dir:
+                    from masked_item_transformer import ordered_histories
+                    from product_text import compare_transformer
+
+                    directory = args.transformer_blend_dir
+                    transformer = json.loads((directory / "metrics.json").read_text(encoding="utf-8"))
+                    if transformer["data_hash"] != data_hash or transformer["split_hash"] != split_hash:
+                        raise ValueError("Transformer checkpoint does not match the validation split")
+                    metrics = compare_transformer(
+                        args.product_text_dir, ordered_histories(args.data_dir / "train.csv", train),
+                        directory / "chronological.pt", interactions, users, validation,
+                        lightgcn, features, profiles, train, item_cf=weighted_cf, mult_vae=vae,
+                        ordering_scores=sources, review_model=review_model, alternate_collaborative=model,
+                        fism_model=fism,
+                    )
+                    metrics.update(data_hash=data_hash, split_hash=split_hash, transformer_epochs=transformer["epochs"])
+                    args.output_dir.mkdir(parents=True)
+                    save_json(args.output_dir / "metrics.json", metrics)
+                    print(json.dumps(metrics), flush=True)
+                    return
+
                 prior_targets = None
                 expected_hits = None
                 if args.product_text_holdout:
@@ -675,6 +721,19 @@ def main():
                 )
                 if observer is not None:
                     metrics["last_slot"] = observer.evaluate(users, validation, ranks[0.0], ranks[0.10])
+                if args.transformer_candidates:
+                    directory = args.transformer_candidates
+                    transformer = json.loads((directory / "metrics.json").read_text(encoding="utf-8"))
+                    if transformer["data_hash"] != data_hash or transformer["split_hash"] != split_hash:
+                        raise ValueError("Transformer candidates do not match the validation split")
+                    metrics["transformer_candidate_union"] = {}
+                    for name in ("chronological", "shuffled"):
+                        with np.load(directory / f"{name}_candidates.npz") as arrays:
+                            if not np.array_equal(arrays["users"], users):
+                                raise ValueError("Transformer candidate users do not match")
+                            metrics["transformer_candidate_union"][name] = candidate_union_coverage(
+                                users, validation, ranks[0.0], arrays["item_ids"], source="transformer",
+                            )
                 args.output_dir.mkdir(parents=True)
                 save_json(args.output_dir / "metrics.json", metrics)
                 print(json.dumps(metrics), flush=True)

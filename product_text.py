@@ -195,6 +195,46 @@ def compare_fixed_e5(embeddings, interactions, users, validation, prior_targets,
     }
 
 
+def compare_transformer(embeddings, histories, checkpoint, interactions, users, validation,
+                        model, features, profiles, train, **options):
+    from masked_item_transformer import MaskedItemTransformer, batches
+
+    device = next(model.parameters()).device
+    variant = "title_category"
+    semantic = load_semantic_profiles(embeddings, interactions, device, selected=(variant,))
+    transformer = MaskedItemTransformer().to(device)
+    transformer.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    transformer.eval()
+
+    def score(batch):
+        return torch.cat([transformer(sequence, positions)
+                          for _, sequence, positions, _ in batches(histories, batch, None)], dim=0)
+
+    control = (0.10, variant, 0.05)
+    fractions = (0.05, 0.10, 0.20)
+    settings = (0.0, control, *[(*control, fraction) for fraction in fractions])
+    ranks = predict_hybrid(
+        model, features, profiles, train, users, settings, 1024, semantic_content=semantic,
+        transformer_score=score, top_k=DIAGNOSTIC_DEPTH, **options,
+    )
+    base = [rerank_protected(old, new, 18, 30) for old, new in zip(ranks[0.0], ranks[control], strict=True)]
+    base_hits = [validation[user].intersection(row) for user, row in zip(users, base, strict=True)]
+    results = []
+    for fraction in fractions:
+        reranked = [rerank_protected(old, new, 18, 30)
+                    for old, new in zip(ranks[0.0], ranks[(*control, fraction)], strict=True)]
+        hits = [validation[user].intersection(row) for user, row in zip(users, reranked, strict=True)]
+        results.append({
+            "transformer_weight_in_collaborative": fraction,
+            **recall_at_20(users, reranked, validation),
+            "gained_hits": sum(len(new - old) for old, new in zip(base_hits, hits, strict=True)),
+            "lost_hits": sum(len(old - new) for old, new in zip(base_hits, hits, strict=True)),
+            "changed_item_sets": sum(set(old) != set(new) for old, new in zip(base, reranked, strict=True)),
+        })
+    return {"variant": "chronological", "protected_top": 18, "candidate_depth": 30,
+            "e5_weight_in_content": 0.05, "baseline": recall_at_20(users, base, validation), "results": results}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metadata", type=Path, required=True)

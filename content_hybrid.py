@@ -199,7 +199,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    content_model=None, mult_vae=None, ordering_scores=None, review_vectors=None,
                    review_model=None, ordering_cf_product=False, local_cf_scores=None,
                    alternate_collaborative=None, fism_model=None, higher_order_score=None,
-                   baseline_score_observer=None, semantic_content=None):
+                   baseline_score_observer=None, semantic_content=None, transformer_score=None,
+                   retrieval_observer=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -241,6 +242,8 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
         if alternate_collaborative is not None:
             alternate_scores = alternate_users[indices] @ alternate_items.T
             alternate_z = standardize_unseen(alternate_scores, mask, unseen_counts)
+        if transformer_score is not None:
+            transformer_z = standardize_unseen(transformer_score(batch), mask, unseen_counts)
         if fism_model is not None:
             fism_scores = fism_users[indices] @ fism_items.T + fism_model.item_bias
             fism_z = standardize_unseen(fism_scores, mask, unseen_counts)
@@ -295,6 +298,17 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 name: standardize_unseen(torch.from_numpy(source[batch].toarray()).to(device), mask, unseen_counts)
                 for name, source in local_cf_scores.items()
             }
+        if retrieval_observer is not None:
+            source_scores = {
+                "graph": collaborative_z.lerp(alternate_z, 0.25),
+                "item_cf": cf_scores,
+                "ease": ease_z,
+                "ordering": ordering_z["original_16"],
+            }
+            retrieval_observer(batch, {
+                name: scores.masked_fill(mask, -torch.inf).topk(top_k, dim=1).indices.cpu().numpy()
+                for name, scores in source_scores.items()
+            })
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
             if fism_model is not None:
@@ -305,8 +319,10 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                     if semantic_content is None:
                         fism_weight, ease_weight = weight
                     else:
-                        fism_weight, variant, text_weight = weight
+                        fism_weight, variant, text_weight = weight[:3]
                         mixed_content = content_z.lerp(semantic_z[variant], text_weight)
+                        if len(weight) == 4:
+                            combined = combined.lerp(transformer_z, weight[3])
                 mixed_cf = cf_scores if fism_weight == 0 else cf_scores.lerp(fism_z, fism_weight)
                 if ease_weight:
                     mixed_cf = mixed_cf.lerp(ease_z, ease_weight)

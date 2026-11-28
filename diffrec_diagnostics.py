@@ -9,7 +9,7 @@ from lightgcn import recall_at_20
 DIAGNOSTIC_DEPTH = 100
 
 
-def candidate_union_coverage(users, validation, control, standalone):
+def candidate_union_coverage(users, validation, control, standalone, source="fism"):
     """Measure coverage gains from adding ranked candidates to the existing Top-50."""
     depths = (5, 10, 20)
     baseline_hits = 0
@@ -31,7 +31,7 @@ def candidate_union_coverage(users, validation, control, standalone):
         "users": len(users), "validation_targets": targets, "baseline_depth": 50,
         "baseline_hits": baseline_hits, "baseline_coverage": baseline_hits / targets,
         "results": [
-            {"fism_depth": depth, **result,
+            {f"{source}_depth": depth, **result,
              "mean_added_candidates": result["added_candidates"] / len(users),
              "union_hits": baseline_hits + result["added_hits"],
              "union_coverage": (baseline_hits + result["added_hits"]) / targets}
