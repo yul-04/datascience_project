@@ -1,0 +1,59 @@
+"""Analyze changes near the Top-20 boundary on fixed validation data."""
+
+from collections import Counter
+
+from baseline import TOP_K
+from lightgcn import recall_at_20
+
+
+DIAGNOSTIC_DEPTH = 100
+
+
+def evaluate_rankings(users, validation, control, replacement):
+    baseline = [items[:TOP_K] for items in control]
+    new = [items[:TOP_K] for items in replacement]
+    bins = ("21-30", "31-50", "51-100", "101+")
+    gained_ranks = dict.fromkeys(bins, 0)
+    lost_ranks = dict.fromkeys(bins, 0)
+    settings = [(protected, depth) for protected in (10, 15, 18) for depth in (30, 50)]
+    reranked = {setting: [] for setting in settings}
+    for user, before, after in zip(users, control, replacement, strict=True):
+        actual = validation[user]
+        old_hits, new_hits = actual.intersection(before[:TOP_K]), actual.intersection(after[:TOP_K])
+        for hits, ranking, counts in (
+            (new_hits - old_hits, before, gained_ranks),
+            (old_hits - new_hits, after, lost_ranks),
+        ):
+            ranks = {item: rank for rank, item in enumerate(ranking, 1)}
+            for item in hits:
+                rank = ranks.get(item, DIAGNOSTIC_DEPTH + 1)
+                bucket = next((label for upper, label in zip((30, 50, 100), bins) if rank <= upper), bins[-1])
+                counts[bucket] += 1
+
+        for protected, depth in settings:
+            pool = before[protected:depth]
+            allowed = set(pool)
+            ordered = [item for item in after if item in allowed]
+            ranked = set(ordered)
+            ordered.extend(item for item in pool if item not in ranked)
+            reranked[protected, depth].append(before[:protected] + ordered[:TOP_K - protected])
+
+    def measure(items):
+        changes = Counter(gained_hits=0, lost_hits=0)
+        for user, before, after in zip(users, baseline, items, strict=True):
+            old_hits = validation[user].intersection(before)
+            new_hits = validation[user].intersection(after)
+            changes["gained_hits"] += len(new_hits - old_hits)
+            changes["lost_hits"] += len(old_hits - new_hits)
+        return {**recall_at_20(users, items, validation), **changes}
+
+    return {
+        "baseline": recall_at_20(users, baseline, validation),
+        "replacement": measure(new),
+        "gained_hits_by_baseline_rank": gained_ranks,
+        "lost_hits_by_replacement_rank": lost_ranks,
+        "reranking": [
+            {"protected_top": protected, "candidate_depth": depth, **measure(items)}
+            for (protected, depth), items in reranked.items()
+        ],
+    }

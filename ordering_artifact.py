@@ -121,6 +121,7 @@ def main():
     parser.add_argument("--diffrec-dir", type=Path, help="Validate DiffRec in the existing Mult-VAE slot")
     parser.add_argument("--recvae-weight-grid", action="store_true", help="Sweep the RecVAE blend weight")
     parser.add_argument("--diffrec-weight-grid", action="store_true", help="Sweep the DiffRec blend weight")
+    parser.add_argument("--diffrec-diagnostics", action="store_true", help="Analyze DiffRec rank changes and protected reranking")
     parser.add_argument("--higher-order-cf", action="store_true", help="Validate signed item-pair ridge CF")
     parser.add_argument("--fine-grid", action="store_true",
                         help="Compare radii 8–32 and blend weights 2.5–10% in validation")
@@ -152,6 +153,8 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.diffrec_diagnostics and (not args.diffrec_dir or args.diffrec_weight_grid):
+        parser.error("--diffrec-diagnostics requires --diffrec-dir without the weight grid")
     if args.higher_order_cf and (not args.validation_file or not args.xsimgcl_dir
                                  or args.xsimgcl_mix or args.fism_dir or args.recvae_dir):
         parser.error("--higher-order-cf requires the fixed XSimGCL validation ensemble")
@@ -397,6 +400,27 @@ def main():
             if solo != {key: trained["best"][key] for key in solo}:
                 raise ValueError(f"The {name} checkpoint did not reproduce its standalone score")
             graph_weight = 0.25
+            if args.diffrec_diagnostics:
+                from diffrec_diagnostics import DIAGNOSTIC_DEPTH, evaluate_rankings
+
+                ranks = [
+                    predict_hybrid(
+                        lightgcn, features, profiles, train, users, (graph_weight,), 1024,
+                        item_cf=weighted_cf, mult_vae=vae_model, ordering_scores=sources,
+                        review_model=review_model, alternate_collaborative=model, top_k=DIAGNOSTIC_DEPTH,
+                    )[graph_weight]
+                    for vae_model in (vae, replacement)
+                ]
+                metrics = evaluate_rankings(users, validation, *ranks)
+                expected = next(r for r in baseline["results"] if r["xsimgcl_weight_in_collaborative"] == graph_weight)
+                if metrics["baseline"]["validation_hits"] != expected["validation_hits"]:
+                    raise ValueError("The diagnostic Top-20 did not reproduce the existing ensemble")
+                metrics.update(data_hash=data_hash, split_hash=split_hash, diffrec_epoch=trained["best"]["epoch"],
+                               vae_weight=0.025, diagnostic_depth=DIAGNOSTIC_DEPTH)
+                args.output_dir.mkdir(parents=True)
+                save_json(args.output_dir / "metrics.json", metrics)
+                print(json.dumps(metrics), flush=True)
+                return
             if args.recvae_weight_grid or args.diffrec_weight_grid:
                 weights = (0.0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.075, 0.10)
                 hybrid_options = dict(item_cf=weighted_cf, ordering_scores=sources,
