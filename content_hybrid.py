@@ -200,7 +200,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                    review_model=None, ordering_cf_product=False, local_cf_scores=None,
                    alternate_collaborative=None, fism_model=None, higher_order_score=None,
                    baseline_score_observer=None, semantic_content=None, transformer_score=None,
-                   retrieval_observer=None):
+                   retrieval_observer=None, context_score_observer=None):
     if content_model is None:
         item_features_t = item_features.T.tocsr()
     else:
@@ -287,6 +287,11 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             review_users, review_items = review_vectors
             review_batch = torch.from_numpy(review_users[batch].toarray()).to(device)
             review_z = standardize_unseen(review_batch @ review_items.T, mask, unseen_counts)
+        if context_score_observer is not None:
+            context_score_observer(batch, {
+                "tfidf_score": content_z, "review_lightfm_score": review_z,
+                "e5_score": semantic_z["title_category"],
+            })
         if review_vectors is not None or review_model is not None:
             ordering_baseline = hybrid.lerp(ordering_z["original_16"], 0.05)
             if ordering_cf_product:
@@ -308,7 +313,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
             retrieval_observer(batch, {
                 name: scores.masked_fill(mask, -torch.inf).topk(top_k, dim=1).indices.cpu().numpy()
                 for name, scores in source_scores.items()
-            })
+            }, source_scores)
         for weight in weights:
             # Use the original scores for the checkpoint-only control.
             if fism_model is not None:
@@ -368,7 +373,7 @@ def predict_hybrid(model, item_features, user_features, train, users, weights, b
                 scores = collaborative.clone() if weight == 0 else collaborative_z.lerp(content_z, weight)
             scores.masked_fill_(mask, -torch.inf)
             candidates = scores.topk(top_k, dim=1).indices
-            if baseline_score_observer is not None and weight == 0:
+            if baseline_score_observer is not None and (weight == 0 or retrieval_observer is not None):
                 baseline_score_observer(batch, scores, candidates)
             if candidate_features is not None:
                 candidate_features(batch, candidates.cpu().numpy(), [

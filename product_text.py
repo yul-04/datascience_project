@@ -105,11 +105,11 @@ def load_semantic_profiles(embeddings, interactions, device, selected=None):
 
 
 def evaluate_text(embeddings, interactions, users, validation, expected_hits,
-                  model, features, profiles, train, prior_targets=None, **options):
+                  model, features, profiles, train, prior_targets=None, ranking_export=None, **options):
     device = next(model.parameters()).device
     if prior_targets is not None:
         return compare_fixed_e5(embeddings, interactions, users, validation, prior_targets,
-                                model, features, profiles, train, device, **options)
+                                model, features, profiles, train, device, ranking_export=ranking_export, **options)
     variants = load_semantic_profiles(embeddings, interactions, device)
     standalone = {}
     for name in ("tfidf", *variants):
@@ -154,7 +154,7 @@ def evaluate_text(embeddings, interactions, users, validation, expected_hits,
 
 
 def compare_fixed_e5(embeddings, interactions, users, validation, prior_targets,
-                     model, features, profiles, train, device, **options):
+                     model, features, profiles, train, device, ranking_export=None, **options):
     encoder = json.loads((embeddings / "metadata.json").read_text(encoding="utf-8"))
     if encoder["model"] != E5_MODEL or encoder["max_tokens"] != 256 or encoder["prefix"] != "query: ":
         raise ValueError("The validated E5 encoder is required")
@@ -172,6 +172,9 @@ def compare_fixed_e5(embeddings, interactions, users, validation, prior_targets,
     fixed, e5 = reranked
     if any(before[:18] != after[:18] for before, after in zip(fixed, e5, strict=True)):
         raise ValueError("E5 changes the protected prefix")
+    if ranking_export is not None:
+        ranking_export.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(ranking_export, users=np.asarray(users), item_ids=np.asarray(e5, dtype=np.int32))
 
     def score(targets):
         gained = lost = 0

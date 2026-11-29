@@ -151,6 +151,13 @@ def main():
     parser.add_argument("--fism-diagnostics", action="store_true", help="Analyze FISM coverage and protected reranking")
     parser.add_argument("--transformer-candidates", type=Path, help="Measure additional masked Transformer candidates")
     parser.add_argument("--independent-candidate-pools", action="store_true", help="Compare fixed-budget retrieval pools")
+    parser.add_argument("--ranker-pool-embeddings", type=Path, help="Generate CatBoost candidates and feature scores together")
+    expansion_mode = parser.add_mutually_exclusive_group()
+    expansion_mode.add_argument("--fism-pool-expansion", nargs=2, type=Path, metavar=("FIXED_POOL", "FISM_DIR"))
+    expansion_mode.add_argument("--diffrec-pool-expansion", nargs=2, type=Path, metavar=("FIXED_POOL", "DIFFREC_DIR"))
+    expansion_mode.add_argument("--ensemble-pool-expansion", type=Path, metavar="FIXED_POOL")
+    parser.add_argument("--candidate-context-scores", nargs=2, type=Path,
+                        metavar=("FIXED_SCORES", "E5_EMBEDDINGS"), help="Export extra features for the fixed pool")
     parser.add_argument("--transformer-blend-dir", type=Path, help="Validate time-ordered Transformer with the E5 submission recipe")
     parser.add_argument("--fism-last-slot", action="store_true", help="Evaluate FISM candidates for the final slot")
     parser.add_argument("--ease-recheck", type=positive_int, help="Recheck EASE against the FISM reranker")
@@ -164,6 +171,24 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if (args.fism_pool_expansion or args.diffrec_pool_expansion) and (
+        not args.ranker_pool_embeddings or not args.validation_file
+    ):
+        parser.error("FISM and DiffRec pool expansion require validation candidate generation")
+    if args.ensemble_pool_expansion and not args.ranker_pool_embeddings:
+        parser.error("Ensemble pool expansion requires candidate generation")
+    if args.ranker_pool_embeddings and (
+        not args.xsimgcl_dir or not args.review_lightfm_dir or args.fism_dir
+        or args.xsimgcl_mix or args.independent_candidate_pools or args.candidate_context_scores
+        or (args.submit and (args.xsimgcl_weight != 0.25 or args.cf_source_exponent != 0.40
+                             or args.verified_purchase_boost != 0.5))
+    ):
+        parser.error("--ranker-pool-embeddings requires the fixed candidate source settings")
+    if args.candidate_context_scores and (
+        not args.validation_file or not args.xsimgcl_dir or args.xsimgcl_mix or args.fism_dir
+        or args.independent_candidate_pools
+    ):
+        parser.error("--candidate-context-scores requires fixed XSimGCL validation")
     if args.independent_candidate_pools and (
         not args.validation_file or not args.xsimgcl_dir or args.xsimgcl_mix or args.fism_dir
         or args.higher_order_cf or args.recvae_dir or args.diffrec_dir
@@ -217,7 +242,7 @@ def main():
         parser.error("--xsimgcl-weight requires submission with an XSimGCL checkpoint")
     if not 0 <= args.cf_source_exponent <= 1 or (not args.submit and args.cf_source_exponent != 0.5):
         parser.error("--cf-source-exponent requires submission and a value from 0 to 1")
-    if args.validation_file and args.baseline_metrics is None and not args.product_text_holdout:
+    if args.validation_file and args.baseline_metrics is None and not (args.product_text_holdout or args.ranker_pool_embeddings):
         parser.error("--baseline-metrics is required for validation")
     if args.fine_grid and args.submit:
         parser.error("--fine-grid requires validation")
@@ -342,6 +367,27 @@ def main():
             review_model=review_model,
             alternate_collaborative=xsimgcl_model,
         )
+        if args.ranker_pool_embeddings:
+            from candidate_pool import generate_ranker_pool
+
+            expansion = None
+            if args.ensemble_pool_expansion:
+                fixed_dir = args.ensemble_pool_expansion
+                record = json.loads((fixed_dir / "metrics.json").read_text(encoding="utf-8"))
+                if record["data_hash"] != data_hash or record["split_hash"] is not None:
+                    raise ValueError("The reference must be a matching full-data pool")
+                with np.load(fixed_dir / "candidates.npz") as stored:
+                    if not np.array_equal(stored["users"], test_users):
+                        raise ValueError("Reference pool user order differs")
+                    fixed = {name: stored[name] for name in ("baseline", "graph", "item_cf", "ease", "ordering")}
+                expansion = (fixed, fixed["baseline"][:, :TOP_K], "ensemble")
+            generate_ranker_pool(
+                args.output_dir, data_hash, split_hash, args.ranker_pool_embeddings, interactions,
+                signals["verified_purchase"], list(test_users), validation, lightgcn, features, profiles, train,
+                expansion=expansion,
+                **options,
+            )
+            return
         fism_metrics = {}
         if args.fism_dir:
             from diffrec_diagnostics import DIAGNOSTIC_DEPTH, rerank_protected
@@ -457,6 +503,65 @@ def main():
         support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
         weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
         sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        if args.ranker_pool_embeddings:
+            from candidate_pool import generate_ranker_pool
+
+            expansion = None
+            if args.fism_pool_expansion or args.diffrec_pool_expansion or args.ensemble_pool_expansion:
+                fixed_dir, model_dir = (args.fism_pool_expansion or args.diffrec_pool_expansion
+                                        or (args.ensemble_pool_expansion, None))
+                for directory in (fixed_dir, model_dir):
+                    if directory is None:
+                        continue
+                    record = json.loads((directory / "metrics.json").read_text(encoding="utf-8"))
+                    if record["data_hash"] != data_hash or record["split_hash"] != split_hash:
+                        raise ValueError("The fixed candidate pool or expansion checkpoint does not match")
+                with np.load(fixed_dir / "candidates.npz") as stored:
+                    if not np.array_equal(stored["users"], users):
+                        raise ValueError("Fixed candidate pool users do not match")
+                    fixed = {name: stored[name] for name in ("baseline", "graph", "item_cf", "ease", "ordering")}
+                if model_dir is not None:
+                    state = torch.load(model_dir / "best.pt", map_location="cpu", weights_only=True)
+                if args.fism_pool_expansion:
+                    from fism import FISM
+
+                    source_name = "fism"
+                    expansion_model = FISM(pairs, device).to(device)
+                    expansion_model.load_state_dict(state)
+                    extra = predict(expansion_model, users, train, 1024)
+                elif args.diffrec_pool_expansion:
+                    from diffrec import DiffRec
+                    from mult_vae import recommend
+
+                    source_name = "diffrec"
+                    expansion_model = DiffRec().to(device)
+                    expansion_model.load_state_dict(state)
+                    extra = recommend(expansion_model, interactions, users, 512, device)
+                else:
+                    source_name = "ensemble"
+                    extra = fixed["baseline"][:, :TOP_K]
+                expansion = (fixed, np.asarray(extra, dtype=np.int32), source_name)
+            generate_ranker_pool(
+                args.output_dir, data_hash, split_hash, args.ranker_pool_embeddings, interactions,
+                signals["verified_purchase"], users, validation, lightgcn, features, profiles, train,
+                expansion=expansion,
+                item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources,
+                review_model=review_model, alternate_collaborative=model,
+            )
+            return
+        if args.candidate_context_scores:
+            from candidate_pool import export_context_scores
+
+            fixed, embeddings = args.candidate_context_scores
+            metrics = export_context_scores(
+                args.output_dir, fixed, data_hash, split_hash, embeddings, interactions,
+                signals["verified_purchase"], users, lightgcn, features, profiles, train,
+                item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources,
+                review_model=review_model, alternate_collaborative=model,
+            )
+            save_json(args.output_dir / "metrics.json", metrics)
+            print(json.dumps(metrics), flush=True)
+            return
         if args.independent_candidate_pools:
             from candidate_pool import evaluate_pools
 
@@ -662,13 +767,14 @@ def main():
                     lightgcn, features, profiles, train, item_cf=weighted_cf, mult_vae=vae,
                     ordering_scores=sources, review_model=review_model, alternate_collaborative=model,
                     fism_model=fism, prior_targets=prior_targets,
+                    ranking_export=args.output_dir / "recommendations.npz" if args.product_text_holdout else None,
                 )
                 if args.product_text_holdout:
                     metrics["fixed_epochs"] = dict(zip(
                         ("lightgcn", "mult_vae", "xsimgcl", "review_lightfm", "fism"), epochs, strict=True,
                     ))
                 metrics.update(data_hash=data_hash, split_hash=split_hash)
-                args.output_dir.mkdir(parents=True)
+                args.output_dir.mkdir(parents=True, exist_ok=bool(args.product_text_holdout))
                 save_json(args.output_dir / "metrics.json", metrics)
                 print(json.dumps(metrics), flush=True)
                 return
