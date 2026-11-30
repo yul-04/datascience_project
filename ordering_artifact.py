@@ -160,6 +160,7 @@ def main():
     expansion_mode.add_argument("--ensemble-pool-expansion", type=Path, metavar="FIXED_POOL")
     expansion_mode.add_argument("--vbpr-pool-expansion", nargs=2, type=Path, metavar=("FIXED_POOL", "VBPR_DIR"))
     expansion_mode.add_argument("--graph-pool-expansion", nargs=3, metavar=("FIXED_POOL", "EXPANSION_DIR", "POLICY"))
+    expansion_mode.add_argument("--text-pool-expansion", nargs=2, type=Path, metavar=("FIXED_POOL", "TOWER_DIR"))
     parser.add_argument("--candidate-context-scores", nargs=2, type=Path,
                         metavar=("FIXED_SCORES", "E5_EMBEDDINGS"), help="Export extra features for the fixed pool")
     parser.add_argument("--transformer-blend-dir", type=Path, help="Validate time-ordered Transformer with the E5 submission recipe")
@@ -175,6 +176,8 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
+    if args.text_pool_expansion and not args.ranker_pool_embeddings:
+        parser.error("--text-pool-expansion requires ranker pool generation")
     if args.graph_pool_expansion and (
         not args.ranker_pool_embeddings or not args.validation_file
         or args.graph_pool_expansion[2] not in ("deeper", "support_21_100")
@@ -386,6 +389,10 @@ def main():
             from candidate_pool import generate_ranker_pool
 
             expansion = None
+            if args.text_pool_expansion:
+                from candidate_pool import load_text_expansion
+
+                expansion = load_text_expansion(*args.text_pool_expansion, list(test_users), train, data_hash, split_hash)
             if args.ensemble_pool_expansion:
                 fixed_dir = args.ensemble_pool_expansion
                 record = json.loads((fixed_dir / "metrics.json").read_text(encoding="utf-8"))
@@ -532,6 +539,10 @@ def main():
             from candidate_pool import generate_ranker_pool
 
             expansion = None
+            if args.text_pool_expansion:
+                from candidate_pool import load_text_expansion
+
+                expansion = load_text_expansion(*args.text_pool_expansion, users, train, data_hash, split_hash)
             if args.graph_pool_expansion:
                 from candidate_pool import load_graph_expansion
 

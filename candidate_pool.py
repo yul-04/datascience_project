@@ -53,6 +53,27 @@ def load_graph_expansion(fixed_dir, proposal_dir, policy, users, data_hash, spli
     return fixed, extra, "graph_expansion"
 
 
+def load_text_expansion(fixed_dir, proposal_dir, users, train, data_hash, split_hash):
+    reference = json.loads((fixed_dir / "metrics.json").read_text())
+    proposal = json.loads((proposal_dir / "metrics.json").read_text())
+    if (reference["data_hash"], reference["split_hash"]) != (data_hash, split_hash):
+        raise ValueError("Fixed candidate split differs")
+    if proposal.get("split_hash", reference["split_hash"]) != split_hash or proposal["training_catalog"] != "full":
+        raise ValueError("Expected full-catalog proposals for this split")
+    with np.load(fixed_dir / "candidates.npz") as archive, np.load(proposal_dir / "candidates.npz") as candidates:
+        if not np.array_equal(users, archive["users"]) or not np.array_equal(users, candidates["users"]):
+            raise ValueError("Text proposal users differ")
+        fixed = {name: archive[name] for name in ("baseline", "graph", "item_cf", "ease", "ordering", "ensemble_extra")}
+        extra = candidates["two_tower"]
+    if extra.shape != (len(users), 10):
+        raise ValueError("Expected ten proposals per user")
+    for index, (user, row) in enumerate(zip(users, extra, strict=True)):
+        existing = set().union(*(fixed[name][index] for name in fixed if name != "baseline"))
+        if len(set(row)) != 10 or np.any(row < 0) or set(row) & (existing | train[user]):
+            raise ValueError("Text proposal overlaps existing candidates or training history")
+    return fixed, extra, "text_tower"
+
+
 def evaluate_support_expansion(output, fixed_dir, data_hash, split_hash, interactions,
                                users, validation, support, model, features, profiles, train, **options):
     from collections import Counter
