@@ -30,6 +30,105 @@ def generate_ranker_pool(output, data_hash, split_hash, embeddings, interactions
     print(json.dumps(extra), flush=True)
 
 
+def load_graph_expansion(fixed_dir, proposal_dir, policy, users, data_hash, split_hash):
+    for directory in (fixed_dir, proposal_dir):
+        metrics = json.loads((directory / "metrics.json").read_text(encoding="utf-8"))
+        if (metrics["data_hash"], metrics["split_hash"]) != (data_hash, split_hash):
+            raise ValueError("Graph expansion inputs do not match the validation split")
+    with np.load(fixed_dir / "candidates.npz") as stored:
+        if not np.array_equal(stored["users"], users):
+            raise ValueError("Fixed candidate users differ")
+        fixed = {name: stored[name] for name in ("baseline", "graph", "item_cf", "ease", "ordering", "ensemble_extra")}
+    with np.load(proposal_dir / "expanded_rankings.npz") as stored:
+        if not np.array_equal(stored["users"], users):
+            raise ValueError("Graph proposal users differ")
+        proposals = stored[f"graph_{policy}"]
+    extra = np.empty((len(users), 50), dtype=np.int32)
+    for index, row in enumerate(proposals):
+        existing = set().union(*(fixed[name][index] for name in fixed if name != "baseline"))
+        new = [item for item in row if item not in existing][:50]
+        if len(set(new)) != 50:
+            raise ValueError("Expected exactly 50 distinct new graph candidates per user")
+        extra[index] = new
+    return fixed, extra, "graph_expansion"
+
+
+def evaluate_support_expansion(output, fixed_dir, data_hash, split_hash, interactions,
+                               users, validation, support, model, features, profiles, train, **options):
+    from collections import Counter
+
+    from rank_candidate_union import SOURCE_NAMES
+
+    record = json.loads((fixed_dir / "metrics.json").read_text(encoding="utf-8"))
+    if (record["data_hash"], record["split_hash"]) != (data_hash, split_hash):
+        raise ValueError("Reference candidates do not match this split")
+    with np.load(fixed_dir / "candidates.npz") as stored:
+        if not np.array_equal(stored["users"], users):
+            raise ValueError("Reference users differ")
+        fixed = {name: stored[name] for name in (*SOURCE_NAMES, "ensemble_extra")}
+    eligible = (support >= 21) & (support <= 100)
+    original = Counter()
+    results = defaultdict(Counter)
+    proposals = defaultdict(list)
+    offset = 0
+    weights = fit(torch.from_numpy((interactions.T @ interactions).toarray()), 500)
+    eligible_ids = torch.from_numpy(eligible).to(weights.device)
+
+    def collect(batch, ranks, scores):
+        nonlocal offset
+        if batch != users[offset:offset + len(batch)]:
+            raise ValueError("Observed users differ from the reference")
+        history = interactions[batch].tocoo()
+        seen_rows = torch.as_tensor(history.row, device=weights.device, dtype=torch.long)
+        seen_items = torch.as_tensor(history.col, device=weights.device, dtype=torch.long)
+        for name, matrix in scores.items():
+            targeted = matrix.masked_fill(~eligible_ids, -torch.inf)
+            targeted[seen_rows, seen_items] = -torch.inf
+            values, items = targeted.topk(300, dim=1)
+            if not torch.isfinite(values).all().item():
+                raise ValueError("Too few eligible unseen items")
+            proposals[name, "deeper"].append(ranks[name].astype(np.int32))
+            proposals[name, "support_21_100"].append(items.cpu().numpy().astype(np.int32))
+        offset += len(batch)
+
+    predict_hybrid(model, features, profiles, train, users, (0.25,), 1024,
+                   joint_ease_weights=weights, retrieval_observer=collect, top_k=300, **options)
+    if offset != len(users):
+        raise ValueError("Incomplete retrieval")
+    candidates = {key: np.concatenate(parts) for key, parts in proposals.items()}
+    for i, user in enumerate(users):
+        existing = set().union(*(rows[i] for rows in fixed.values()))
+        truth = validation[user]
+        mid = {item for item in truth if eligible[item]}
+        reachable = truth & existing
+        original["hits"] += len(reachable)
+        original["mid_hits"] += len(mid & existing)
+        original["mid_targets"] += len(mid)
+        original["users_without_hits"] += int(not reachable)
+        for (source, policy), rows in candidates.items():
+            new = [item for item in rows[i] if item not in existing]
+            for budget in (10, 25, 50):
+                additions = new[:budget]
+                hits = truth.intersection(additions)
+                counts = results[f"{source}/{policy}/{budget}"]
+                counts["added_candidates"] += len(additions)
+                counts["added_hits"] += len(hits)
+                counts["added_mid_hits"] += len(mid & hits)
+                counts["users_with_first_hit"] += int(bool(hits) and not reachable)
+    if original["hits"] != record["untruncated_union"]["hits"]:
+        raise ValueError("Reference coverage did not reproduce")
+    for counts in results.values():
+        counts["mid_coverage"] = (original["mid_hits"] + counts["added_mid_hits"]) / original["mid_targets"]
+        counts["mid_hits_per_10000_added"] = 10000 * counts["added_mid_hits"] / counts["added_candidates"]
+    output.mkdir(parents=True, exist_ok=False)
+    np.savez_compressed(output / "expanded_rankings.npz", users=np.asarray(users),
+                        **{f"{source}_{policy}": rows for (source, policy), rows in candidates.items()})
+    result = {"data_hash": data_hash, "split_hash": split_hash, "reference": original, "results": results}
+    save_json(output / "metrics.json", result)
+    print(json.dumps({"reference": original, "top_results": sorted(
+        results.items(), key=lambda entry: entry[1]["added_mid_hits"], reverse=True)[:6]}), flush=True)
+
+
 def export_context_scores(output_dir, fixed_dir, data_hash, split_hash, embeddings, interactions, verified,
                           users, model, features, profiles, train, **options):
     from product_text import load_semantic_profiles
@@ -97,6 +196,8 @@ def evaluate_pools(interactions, users, validation, expected_hits, output_dir,
             source_batches[name].append(order.astype(np.int32))
         rows = list(ranks.values())
         if extra is not None:
+            if "ensemble_extra" in fixed:
+                rows.append(fixed["ensemble_extra"][start:stop])
             rows.append(extra[start:stop])
         combined = np.concatenate(rows, axis=1)
         candidate_batches.append(combined.astype(np.int32))
@@ -145,10 +246,13 @@ def evaluate_pools(interactions, users, validation, expected_hits, output_dir,
             for rank, item in enumerate(row, 1):
                 votes[item] += 1 / (RRF_K + rank)
         rrf[index] = sorted(votes, key=lambda item: (-votes[item], item))[:DEPTH]
-        raw_size += len(interleaved)
-        raw_hits += len(validation.get(users[index], set()).intersection(interleaved))
+        current_pool = set(interleaved)
+        if fixed is not None and "ensemble_extra" in fixed:
+            current_pool.update(fixed["ensemble_extra"][index])
+        raw_size += len(current_pool)
+        raw_hits += len(validation.get(users[index], set()).intersection(current_pool))
         if extra is not None:
-            added = set(extra[index]) - interleaved.keys()
+            added = set(extra[index]) - current_pool
             added_size += len(added)
             added_hits += len(validation.get(users[index], set()).intersection(added))
 
@@ -166,6 +270,8 @@ def evaluate_pools(interactions, users, validation, expected_hits, output_dir,
         if targets:
             metrics[name] = {"hits": hits, "coverage": hits / targets, "gained_hits": gained, "lost_hits": lost}
     if extra is not None:
+        if "ensemble_extra" in fixed:
+            pools["ensemble_extra"] = fixed["ensemble_extra"]
         pools[f"{source_name}_extra"] = extra
         metrics[f"{source_name}_expansion"] = {"added_hits": added_hits, "mean_added_candidates": added_size / len(users)}
         raw_hits += added_hits

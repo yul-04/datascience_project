@@ -20,6 +20,8 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--models", type=Path, nargs="+", required=True)
     parser.add_argument("--unchanged-pool-reference", type=Path)
+    parser.add_argument("--main-category", action="store_true",
+                        help="Use fold models trained with main_category_history_share")
     args = parser.parse_args()
     import json
 
@@ -66,15 +68,20 @@ def main():
 
     support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
     context = RankerContext(args.data_dir, train, pairs, support)
+    expected_features = (*FEATURES, *extra, *PURCHASE_FEATURES, *METADATA_FEATURES, *JOINT_FEATURES)
+    if args.main_category:
+        from additional_ranker_context import CatalogRankerContext
+
+        context = CatalogRankerContext(context, args.data_dir, train, main_category_only=True)
+        expected_features = (*expected_features, "main_category_history_share")
+    models = [CatBoostRanker().load_model(str(path)) for path in args.models]
+    if any(tuple(model.feature_names_) != expected_features for model in models):
+        raise ValueError("CatBoost model features do not match the validated recipe")
     # Feature construction accepts labels for validation. At inference the groups have empty targets.
     items, features, _ = candidate_features(
         arrays, users, train, {user: set() for user in users}, support, scores, extra, context,
     )
     del scores
-    expected_features = (*FEATURES, *extra, *PURCHASE_FEATURES, *METADATA_FEATURES, *JOINT_FEATURES)
-    models = [CatBoostRanker().load_model(str(path)) for path in args.models]
-    if any(tuple(model.feature_names_) != expected_features for model in models):
-        raise ValueError("CatBoost model features do not match the validated recipe")
     rows = []
     for start in range(0, len(users), 256):
         stop = min(start + 256, len(users))

@@ -152,10 +152,14 @@ def main():
     parser.add_argument("--transformer-candidates", type=Path, help="Measure additional masked Transformer candidates")
     parser.add_argument("--independent-candidate-pools", action="store_true", help="Compare fixed-budget retrieval pools")
     parser.add_argument("--ranker-pool-embeddings", type=Path, help="Generate CatBoost candidates and feature scores together")
+    parser.add_argument("--candidate-coverage-pool", type=Path,
+                        help="Compare deeper and support-filtered retrieval against the saved validation pool")
     expansion_mode = parser.add_mutually_exclusive_group()
     expansion_mode.add_argument("--fism-pool-expansion", nargs=2, type=Path, metavar=("FIXED_POOL", "FISM_DIR"))
     expansion_mode.add_argument("--diffrec-pool-expansion", nargs=2, type=Path, metavar=("FIXED_POOL", "DIFFREC_DIR"))
     expansion_mode.add_argument("--ensemble-pool-expansion", type=Path, metavar="FIXED_POOL")
+    expansion_mode.add_argument("--vbpr-pool-expansion", nargs=2, type=Path, metavar=("FIXED_POOL", "VBPR_DIR"))
+    expansion_mode.add_argument("--graph-pool-expansion", nargs=3, metavar=("FIXED_POOL", "EXPANSION_DIR", "POLICY"))
     parser.add_argument("--candidate-context-scores", nargs=2, type=Path,
                         metavar=("FIXED_SCORES", "E5_EMBEDDINGS"), help="Export extra features for the fixed pool")
     parser.add_argument("--transformer-blend-dir", type=Path, help="Validate time-ordered Transformer with the E5 submission recipe")
@@ -171,10 +175,19 @@ def main():
     parser.add_argument("--verified-purchase-boost", type=float,
                         help="Add this weight to verified purchase interactions for submission")
     args = parser.parse_args()
-    if (args.fism_pool_expansion or args.diffrec_pool_expansion) and (
+    if args.graph_pool_expansion and (
+        not args.ranker_pool_embeddings or not args.validation_file
+        or args.graph_pool_expansion[2] not in ("deeper", "support_21_100")
+    ):
+        parser.error("--graph-pool-expansion requires validation pool generation and a supported policy")
+    if args.candidate_coverage_pool and (
+        not args.validation_file or not args.xsimgcl_dir or args.xsimgcl_mix or args.ranker_pool_embeddings
+    ):
+        parser.error("--candidate-coverage-pool requires the fixed XSimGCL validation setup")
+    if (args.fism_pool_expansion or args.diffrec_pool_expansion or args.vbpr_pool_expansion) and (
         not args.ranker_pool_embeddings or not args.validation_file
     ):
-        parser.error("FISM and DiffRec pool expansion require validation candidate generation")
+        parser.error("FISM, DiffRec and VBPR expansion require validation candidate generation")
     if args.ensemble_pool_expansion and not args.ranker_pool_embeddings:
         parser.error("Ensemble pool expansion requires candidate generation")
     if args.ranker_pool_embeddings and (
@@ -242,7 +255,9 @@ def main():
         parser.error("--xsimgcl-weight requires submission with an XSimGCL checkpoint")
     if not 0 <= args.cf_source_exponent <= 1 or (not args.submit and args.cf_source_exponent != 0.5):
         parser.error("--cf-source-exponent requires submission and a value from 0 to 1")
-    if args.validation_file and args.baseline_metrics is None and not (args.product_text_holdout or args.ranker_pool_embeddings):
+    if args.validation_file and args.baseline_metrics is None and not (
+        args.product_text_holdout or args.ranker_pool_embeddings or args.candidate_coverage_pool
+    ):
         parser.error("--baseline-metrics is required for validation")
     if args.fine_grid and args.submit:
         parser.error("--fine-grid requires validation")
@@ -503,13 +518,28 @@ def main():
         support = np.bincount(pairs[:, 1], minlength=NUM_ITEMS)
         weighted_cf = item_cf_matrices(pairs, 1 + 0.5 * signals["verified_purchase"], source_exponent=0.40)
         sources = {"original_16": neighbor_scores(order, interactions, 16)}
+        if args.candidate_coverage_pool:
+            from candidate_pool import evaluate_support_expansion
+
+            evaluate_support_expansion(
+                args.output_dir, args.candidate_coverage_pool, data_hash, split_hash,
+                interactions, users, validation, support, lightgcn, features, profiles, train,
+                item_cf=weighted_cf, mult_vae=vae, ordering_scores=sources,
+                review_model=review_model, alternate_collaborative=model,
+            )
+            return
         if args.ranker_pool_embeddings:
             from candidate_pool import generate_ranker_pool
 
             expansion = None
-            if args.fism_pool_expansion or args.diffrec_pool_expansion or args.ensemble_pool_expansion:
+            if args.graph_pool_expansion:
+                from candidate_pool import load_graph_expansion
+
+                fixed_dir, proposal_dir, policy = args.graph_pool_expansion
+                expansion = load_graph_expansion(Path(fixed_dir), Path(proposal_dir), policy, users, data_hash, split_hash)
+            if args.fism_pool_expansion or args.diffrec_pool_expansion or args.ensemble_pool_expansion or args.vbpr_pool_expansion:
                 fixed_dir, model_dir = (args.fism_pool_expansion or args.diffrec_pool_expansion
-                                        or (args.ensemble_pool_expansion, None))
+                                        or args.vbpr_pool_expansion or (args.ensemble_pool_expansion, None))
                 for directory in (fixed_dir, model_dir):
                     if directory is None:
                         continue
@@ -520,7 +550,9 @@ def main():
                     if not np.array_equal(stored["users"], users):
                         raise ValueError("Fixed candidate pool users do not match")
                     fixed = {name: stored[name] for name in ("baseline", "graph", "item_cf", "ease", "ordering")}
-                if model_dir is not None:
+                    if args.vbpr_pool_expansion:
+                        fixed["ensemble_extra"] = stored["ensemble_extra"]
+                if model_dir is not None and not args.vbpr_pool_expansion:
                     state = torch.load(model_dir / "best.pt", map_location="cpu", weights_only=True)
                 if args.fism_pool_expansion:
                     from fism import FISM
@@ -537,6 +569,12 @@ def main():
                     expansion_model = DiffRec().to(device)
                     expansion_model.load_state_dict(state)
                     extra = recommend(expansion_model, interactions, users, 512, device)
+                elif args.vbpr_pool_expansion:
+                    source_name = "vbpr"
+                    with np.load(model_dir / "vbpr_candidates.npz") as stored:
+                        if not np.array_equal(stored["users"], users):
+                            raise ValueError("VBPR candidate users do not match")
+                        extra = stored["item_ids"]
                 else:
                     source_name = "ensemble"
                     extra = fixed["baseline"][:, :TOP_K]

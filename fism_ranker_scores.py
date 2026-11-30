@@ -25,13 +25,17 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--fism-dir", type=Path)
     group.add_argument("--diffrec-dir", type=Path)
+    group.add_argument("--vbpr-dir", type=Path)
+    parser.add_argument("--embedding-dir", type=Path)
     args = parser.parse_args()
+    if bool(args.vbpr_dir) != bool(args.embedding_dir):
+        parser.error("--vbpr-dir and --embedding-dir must be used together")
     data, _, _ = load_data(args.data_dir)
     train, validation = load_split(data, args.validation_file, 42, 0.1)
     users = sorted(user for user, targets in validation.items() if targets)
     hashes = {"data_hash": fingerprint(pairs_array(data)), "split_hash": fingerprint(pairs_array(validation))}
-    model_dir = args.fism_dir or args.diffrec_dir
-    name = "fism" if args.fism_dir else "diffrec"
+    model_dir = args.fism_dir or args.diffrec_dir or args.vbpr_dir
+    name = "fism" if args.fism_dir else "diffrec" if args.diffrec_dir else "vbpr"
     for directory in (model_dir, args.score_dir):
         record = json.loads((directory / "metrics.json").read_text(encoding="utf-8"))
         if any(record[key] != value for key, value in hashes.items()):
@@ -44,19 +48,37 @@ def main():
     device = torch.device("cuda")
     pairs = pairs_array(train)
     interactions = binary_interactions(pairs)
-    model = (FISM(pairs, device) if args.fism_dir else DiffRec()).to(device)
-    model.load_state_dict(torch.load(model_dir / "best.pt", map_location="cpu", weights_only=True))
+    if args.vbpr_dir:
+        from vbpr import BPR
+
+        with np.load(args.embedding_dir / "embeddings.npz") as archive:
+            vectors = archive["vectors"]
+        images = torch.from_numpy(vectors).to(device)
+        profiles = torch.nn.functional.normalize(torch.from_numpy(interactions @ vectors).to(device))
+        model = BPR(images).to(device)
+    else:
+        model = (FISM(pairs, device) if args.fism_dir else DiffRec()).to(device)
+    checkpoint = "vbpr.pt" if args.vbpr_dir else "best.pt"
+    model.load_state_dict(torch.load(model_dir / checkpoint, map_location="cpu", weights_only=True))
     model.eval()
     if args.fism_dir:
         user_vectors, item_vectors = model()
     score_rows, rank_rows = [], []
+    image_rows = []
     added_hits = standalone_hits = added_candidates = 0
     for start in range(0, len(users), 512):
         batch = users[start:start + 512]
         fixed = candidates[start:start + len(batch)]
         ids = torch.as_tensor(fixed, dtype=torch.long, device=device)
         history = torch.from_numpy(interactions[batch].toarray()).to(device)
-        scores = (user_vectors[batch] @ item_vectors.T + model.item_bias if args.fism_dir else model(history)[0])
+        if args.fism_dir:
+            scores = user_vectors[batch] @ item_vectors.T + model.item_bias
+        elif args.vbpr_dir:
+            scores = model.all_scores(batch)
+            similar = (profiles[batch] @ images.T).gather(1, ids)
+            image_rows.append(similar.cpu().numpy())
+        else:
+            scores = model(history)[0]
         mask = history.bool()
         scores = standardize_unseen(scores, mask, (~mask).sum(dim=1, keepdim=True))
         scores.masked_fill_(mask, -torch.inf)
@@ -73,7 +95,8 @@ def main():
             added_hits += len(validation[user].intersection(added))
     args.output_dir.mkdir(parents=True, exist_ok=False)
     np.savez_compressed(args.output_dir / "scores.npz", users=np.asarray(users), items=candidates,
-                        **{f"{name}_score": np.concatenate(score_rows), f"{name}_rank": np.concatenate(rank_rows)})
+                        **{f"{name}_score": np.concatenate(score_rows), f"{name}_rank": np.concatenate(rank_rows)},
+                        **({"image_similarity": np.concatenate(image_rows)} if args.vbpr_dir else {}))
     metrics = {**hashes, "model": name, "standalone_top20_hits": standalone_hits, "added_hits_outside_union": added_hits,
                "added_candidates_outside_union": added_candidates, "users": len(users)}
     save_json(args.output_dir / "metrics.json", metrics)

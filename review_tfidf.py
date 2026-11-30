@@ -15,7 +15,7 @@ from content_hybrid import TITLE_WORD, normalize_rows, user_profiles
 from lightgcn import fingerprint, load_split, pairs_array, recall_at_20, save_json
 
 
-def review_features(path, train):
+def review_features(path, train, field="text"):
     documents = [Counter() for _ in range(NUM_ITEMS)]
     included_reviews = excluded_reviews = 0
     with path.open(encoding="utf-8-sig") as source:
@@ -26,8 +26,12 @@ def review_features(path, train):
                 excluded_reviews += 1
                 continue
             included_reviews += 1
-            text = (review.get("text") or "").casefold()
+            text = (review.get(field) or "").casefold()
             documents[item].update(word for word in TITLE_WORD.findall(text) if len(word) >= 2)
+    return document_features(documents), included_reviews, excluded_reviews
+
+
+def document_features(documents):
     document_frequency = Counter()
     for document in documents:
         document_frequency.update(document.keys())
@@ -49,7 +53,7 @@ def review_features(path, train):
     weights = np.log(np.asarray(counts, dtype=np.float32)) + 1
     weights *= idf[columns]
     features = csr_matrix((weights, columns, indptr), shape=(NUM_ITEMS, len(vocabulary)))
-    return normalize_rows(features), included_reviews, excluded_reviews
+    return normalize_rows(features)
 
 
 @torch.inference_mode()
