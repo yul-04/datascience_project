@@ -124,7 +124,7 @@ def train_epoch(model, optimizer, pairs, known_keys, rng, config, device):
 
 
 @torch.no_grad()
-def predict(model, users, seen, batch_size):
+def predict(model, users, seen, batch_size, depth=TOP_K):
     model.eval()
     user_vectors, item_vectors = model()
     device = user_vectors.device
@@ -141,7 +141,7 @@ def predict(model, users, seen, batch_size):
             mask_items.extend(sorted(seen[user]))
         scores[torch.tensor(mask_rows, dtype=torch.long, device=device),
                torch.tensor(mask_items, dtype=torch.long, device=device)] = -torch.inf
-        values, items = scores.topk(TOP_K, dim=1)
+        values, items = scores.topk(depth, dim=1)
         if not torch.isfinite(values).all().item():
             raise ValueError("Prediction requires at least 20 finite unseen item scores")
         predictions.extend(items.cpu().tolist())

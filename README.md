@@ -1,8 +1,33 @@
 # datascience_project
 
-## 과제 시작하기
+## 최종 결과
 
 Amazon 의류·신발·주얼리 상호작용으로 사용자별 상품 20개를 추천합니다. 사용자 36,043명, 상품 19,547개, 학습 상호작용 615,942건이며, 평가 지표는 Recall@20입니다.
+
+| 모델 | 로컬 검증 시드 42 | 로컬 검증 시드 43 | 로컬 검증 시드 46 | Kaggle 공개 점수 |
+| --- | ---: | ---: | ---: | ---: |
+| 인기 상품 기준선 | 0.0214365 | — | — | 0.02292 |
+| 최종 조합 | 0.0752527 | 0.0782080 | 0.0768588 | **0.07864** |
+
+### 최종 추천 방식
+
+1. **후보 생성**. LightGCN·XSimGCL 그래프 점수, 구매 인증 정보를 가중한 비대칭 Item-Item CF, EASE, Ordering Artifact 등을 활용해 추천 후보를 모읍니다. 상품 텍스트 유사도와 스토어·카테고리 정보로 후보를 보강합니다.
+2. **재순위화**. 후보 집합을 함께 보는 Set Transformer와 사용자 이력을 활용하는 HistoryRanker의 점수를 75:25로 결합합니다. 상호작용 이력이 20개 이하인 사용자에게는 기본 학습과 마스킹을 달리한 학습에서 얻은 Set Transformer 점수를 50:50으로 평균합니다.
+3. **Top-20 생성**. 전체 학습 데이터로 만든 후보에 랭커를 적용하고, 사용자가 이미 상호작용한 상품을 제외해 20개를 제출합니다.
+
+### 데이터와 사전학습 모델
+
+추천 실험의 입력은 대회에서 제공한 사용자·상품 상호작용, 리뷰, 상품 메타데이터입니다. 상품 제목·카테고리·특징·설명의 벡터를 추출할 때는 외부 사전학습 모델 [`intfloat/e5-small-v2`](https://huggingface.co/intfloat/e5-small-v2)의 가중치를 고정해 사용했습니다. 외부 데이터셋을 별도로 내려받아 추천 모델의 학습 데이터에 추가한 사례는 없습니다. Ordering Artifact 활용 범위는 아래 대회 공지를 참고하세요.
+
+### 로컬 제출 파일
+
+최고 점수를 기록한 `submission.csv`는 `experiments/product_neighbor_set_ranker_seed46_final_history25_metadata_selective50_augmented_history20_alternate_blend50_category_transition_raw_metadata/`에 있습니다. 사용자 36,043명의 추천 결과를 담고 있습니다. `datasets/`와 `experiments/`는 Git에서 제외됩니다. 최종 제출 스크립트와 학습 산출물은 로컬 `experiments/`에 있으며, 아래 명령은 해당 스크립트와 필요한 선행 산출물이 있는 환경에서 실행할 수 있습니다.
+
+```powershell
+python .\experiments\submit_product_neighbor_seed46.py --raw-metadata-expansion
+```
+
+## 인기 상품 기준선 실행
 
 프로젝트 루트의 `datasets/`에 데이터를 보관합니다. 첫 실행에 필요한 파일은 `train.csv`, `test.csv`이며, 같은 폴더에 `sample_submission.csv`가 있으면 사용자 목록과 컬럼도 대조합니다.
 
@@ -25,14 +50,14 @@ python baseline.py --data-dir .\datasets --output-dir .\experiments\popularity
 
 원본 파일의 행 순서는 유지됩니다. 기준선은 `(user_id, item_id)` 중복을 메모리에서 합치고, 모든 상호작용을 동일하게 취급합니다. 메타데이터와 리뷰를 활용할 때는 `train.csv`와 `train_reviews.jsonl`의 원본 행 대응을 보존해야 합니다. 타임스탬프 단위는 밀리초입니다.
 
-## 진행 순서
+## 초기 실험 순서
 
 1. `datasets/`에 데이터를 준비하고 인기 상품 기준선을 실행합니다. 실제 데이터 집계, Recall@20, 제출 형식을 확인합니다.
 2. GPU 노트북의 RTX 4060 Laptop 8GB에서 `lightgcn.py`를 실행합니다. 처음 5 epoch의 시간과 메모리를 측정한 뒤 학습량을 정합니다.
 3. 동일한 검증 데이터에서 LightGCN 설정을 비교합니다. Ordering Artifact, 상품 메타데이터와 리뷰는 각각 추가했을 때의 점수 변화를 측정합니다.
 4. 선택한 설정을 원본 학습 데이터 전체에 적용해 최종 제출 파일을 생성합니다.
 
-## 두 모델의 추천 방식
+## 초기 두 모델의 추천 방식
 
 ### 인기 상품 추천
 
